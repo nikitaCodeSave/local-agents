@@ -24,7 +24,15 @@ def git_settings(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
     settings.write_bytes(b"")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_AUTHOR_NAME"):
+    for variable in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+    ):
         monkeypatch.delenv(variable, raising=False)
     return settings
 
@@ -169,3 +177,175 @@ def test_git_environment_of_caller_does_not_redirect_history(
     monkeypatch.delenv("GIT_WORK_TREE")
     assert subject(root) == "import: Иванов Пётр"
     assert git(other, "rev-list", "--count", "HEAD").strip() == "1"
+
+
+# --- найдено ревью ------------------------------------------------------------------------------
+
+
+def owner_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Домашний каталог владельца со своими настройками git в `~/.config/git`."""
+    home = tmp_path / "home"
+    (home / ".config" / "git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    return home / ".config" / "git"
+
+
+def revert_in_progress(folder: Path) -> bool:
+    done = subprocess.run(
+        ["git", "-C", str(folder), "rev-parse", "--verify", "--quiet", "REVERT_HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    return done.returncode == 0
+
+
+@needs_git
+def test_owner_ignore_file_does_not_hide_contacts_from_history(
+    tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`~/.config/git/ignore` владельца не прячет файлы Базы от истории."""
+    (owner_home(tmp_path, monkeypatch) / "ignore").write_text("TODO*\n", encoding="utf-8")
+    (root / "TODO Иванов.md").write_text(SKELETON, encoding="utf-8")
+
+    assert History(root).record("import") is True
+
+    assert git(root, "status", "--porcelain") == ""
+    assert subject(root) == "import: TODO Иванов"
+
+
+@needs_git
+def test_owner_attributes_file_does_not_change_bytes_on_undo(
+    tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`~/.config/git/attributes` владельца не меняет переводы строк при отмене."""
+    attributes = owner_home(tmp_path, monkeypatch) / "attributes"
+    attributes.write_text("*.md text eol=crlf\n", encoding="utf-8")
+    history = History(root)
+    file = root / "Иванов Пётр.md"
+    file.write_bytes(SKELETON.encode("utf-8"))
+    history.commit_manual_edits()
+    file.unlink()
+    assert history.record("delete_contact") is True
+
+    history.undo()
+
+    assert file.read_bytes() == SKELETON.encode("utf-8")
+
+
+@needs_git
+def test_relative_root_keeps_history_in_base_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "base").mkdir()
+    (tmp_path / "base" / "Иванов Пётр.md").write_text(SKELETON, encoding="utf-8")
+
+    assert History("base").record("import") is True
+
+    assert (tmp_path / "base" / ".git").is_dir()
+    assert not (tmp_path / "base" / "base").exists()
+    assert subject(tmp_path / "base") == "import: Иванов Пётр"
+
+
+@needs_git
+def test_agent_change_whose_commit_failed_is_still_undone_as_agent_change(root: Path) -> None:
+    """Коммит изменения агента не прошёл — позже оно записано как изменение агента."""
+    history = History(root, warn=lambda text: None)
+    tools = box(root, history)
+    assert not tools.call("create_contact", {"name": "Первый Контакт"}).is_error
+    lock = root / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    assert not tools.call("create_contact", {"name": "Второй Контакт"}).is_error
+    lock.unlink()
+    assert not tools.call("create_contact", {"name": "Третий Контакт"}).is_error
+
+    assert "Третий Контакт" in history.undo()
+    assert "Второй Контакт" in history.undo()
+
+    assert sorted(path.name for path in root.glob("*.md")) == ["Первый Контакт.md"]
+
+
+@needs_git
+def test_undo_conflict_is_rolled_back_when_repository_lives_outside_base(
+    tmp_path: Path, root: Path
+) -> None:
+    """`.git` Базы — файл-ссылка на каталог репозитория в другом месте."""
+    git(root, "init", "--quiet", f"--separate-git-dir={tmp_path / 'store'}")
+    history = History(root)
+    file = root / "Иванов Пётр.md"
+    file.write_text(SKELETON, encoding="utf-8")
+    history.commit_manual_edits()
+    file.write_text(SKELETON.replace("Юрист", "Нотариус"), encoding="utf-8")
+    assert history.record("edit") is True
+    owner_text = SKELETON.replace("Юрист", "Судья").encode("utf-8")
+    file.write_bytes(owner_text)
+
+    with pytest.raises(HistoryError):
+        history.undo()
+
+    assert file.read_bytes() == owner_text
+    assert git(root, "status", "--porcelain") == ""
+    assert not revert_in_progress(root)
+
+
+@needs_git
+def test_git_failure_in_the_middle_of_undo_leaves_files_untouched(
+    tmp_path: Path, root: Path
+) -> None:
+    """Отмена уже вернула файлы, но её коммит не прошёл: файлы возвращаются в прежний вид."""
+    marker = tmp_path / "commit-fails"
+    program = tmp_path / "git-that-may-fail"
+    program.write_text(
+        "#!/bin/sh\n"
+        f'if [ -e "{marker}" ]; then\n'
+        '  for argument in "$@"; do [ "$argument" = commit ] && exit 1; done\n'
+        "fi\n"
+        'exec git "$@"\n',
+        encoding="utf-8",
+    )
+    program.chmod(0o755)
+    history = History(root, git=str(program))
+    file = root / "Иванов Пётр.md"
+    file.write_text(SKELETON, encoding="utf-8")
+    history.commit_manual_edits()
+    agent_text = SKELETON.replace("Юрист", "Нотариус").encode("utf-8")
+    file.write_bytes(agent_text)
+    assert history.record("edit") is True
+    marker.write_bytes(b"")
+
+    with pytest.raises(HistoryError):
+        history.undo()
+
+    assert file.read_bytes() == agent_text
+    assert git(root, "status", "--porcelain") == ""
+    assert not revert_in_progress(root)
+    marker.unlink()
+    assert history.undo() == "edit: Иванов Пётр"
+    assert file.read_bytes() == SKELETON.encode("utf-8")
+
+
+@needs_git
+def test_label_with_control_characters_does_not_raise(root: Path) -> None:
+    (root / "Иванов Пётр.md").write_text(SKELETON, encoding="utf-8")
+
+    assert History(root).record("imp\0ort\nвторая строка") is True
+
+    assert "\n" not in subject(root)
+    assert subject(root).endswith(": Иванов Пётр")
+
+
+@needs_git
+def test_owner_commit_with_unusual_message_does_not_break_undo(root: Path) -> None:
+    """Разделитель записей в сообщении коммита владельца разбору истории не мешает."""
+    history = History(root)
+    file = root / "Иванов Пётр.md"
+    file.write_text(SKELETON, encoding="utf-8")
+    assert history.record("create_contact") is True
+    (root / "заметка.txt").write_text("x\n", encoding="utf-8")
+    git(root, "add", "--all")
+    git(root, *OWNER, "commit", "--quiet", "--message", "тема\x1eхвост\n\nтело\x1e x: y")
+
+    assert history.undo() == "create_contact: Иванов Пётр"
+    assert not file.exists()
