@@ -40,33 +40,36 @@ def file_tools(
 
 
 class _Files:
-    def __init__(self, root: Path, budget: int, check: FormatCheck | None) -> None:
+    def __init__(self, root: Path, max_chars: int, check: FormatCheck | None) -> None:
         self.root = root
-        self.budget = budget
+        self.max_chars = max_chars
         self.check = check
 
     # --- tools -------------------------------------------------------------------------
 
     def read(self, path: str, offset: int = 1, limit: int | None = None) -> str:
         target = self._resolve(path)
+        rel = self._rel(target)
         if target.is_dir():
-            raise ToolError(f"{path!r} is a folder, not a file. Use glob to list the files in it.")
-        lines = _split_lines(self._read_text(target, path))
+            raise ToolError(
+                f"{path!r} is a folder, not a file. To list its files call glob with "
+                f"pattern '*' and path {rel!r}."
+            )
+        lines = _split_lines(self._read_text(target))
         total = len(lines)
-        if total == 0:
-            return "[the file is empty]"
         first = max(offset, 1)
+        if total == 0 and first == 1:
+            return "[the file is empty]"
         if first > total:
             raise ToolError(
-                f"offset {offset} is beyond the end of the file: "
-                f"{self._rel(target)} has {total} lines."
+                f"offset {offset} is beyond the end of the file: {rel} has {total} lines."
             )
         end = total if limit is None or limit < 1 else min(total, first - 1 + limit)
 
         shown: list[str] = []
         used = 0
         index = first - 1
-        while index < end and used + len(lines[index]) <= self.budget:
+        while index < end and used + len(lines[index]) <= self.max_chars:
             shown.append(lines[index])
             used += len(lines[index])
             index += 1
@@ -85,7 +88,7 @@ class _Files:
                 f"continue with offset={index + 1}]",
             )
         # Одна строка длиннее потолка: показываем её начало и идём дальше.
-        cut = lines[index].rstrip("\n")[: max(self.budget - 1, 0)]
+        cut = lines[index].rstrip("\n")[: max(self.max_chars - 1, 0)]
         rest = (
             f"continue with offset={index + 2}"
             if index + 1 < total
@@ -107,39 +110,31 @@ class _Files:
         start = self._resolve(path)
         if not start.exists():
             raise ToolError(f"{path!r} does not exist. Use glob to see which files exist.")
-        name_filter = _glob_matcher(glob) if glob else None
-        base = start if start.is_dir() else start.parent
-        files = [
-            file
-            for file in self._walk(start)
-            if name_filter is None or name_filter(file, base, self.root)
-        ]
+        files = list(self._walk(start))
+        if glob:
+            accepts = _glob_matcher(glob, start if start.is_dir() else start.parent, self.root)
+            files = [file for file in files if accepts(file)]
 
+        # Шаблон ищется и как выражение, и как обычный текст: «7 (916)» — валидное
+        # выражение, но ищут им именно этот текст.
         flags = re.IGNORECASE if ignore_case else 0
         needle = _nfc(pattern)
-        literal = re.compile(re.escape(needle), flags)
+        regexes = [re.compile(re.escape(needle), flags)]
         note = ""
         try:
-            matches = self._search(files, re.compile(needle, flags))
+            regexes.append(re.compile(needle, flags))
         except re.error:
-            matches = self._search(files, literal)
             note = "[the pattern is not a valid regular expression, so it was searched as text]"
-        else:
-            # «(495) 765» — валидное выражение, но ищут им обычно именно этот текст.
-            if not matches and literal.pattern != needle:
-                matches = self._search(files, literal)
-                if matches:
-                    note = "[no matches as a regular expression; these match it as plain text]"
+
+        matches = self._search(files, regexes)
         if not matches:
             return f"No matches found for {pattern!r}."
-
-        shown = _fit(matches, self.budget)
-        if len(shown) < len(matches):
-            note = (
-                f"[showing the first {len(shown)} of {len(matches)} matches; "
-                "narrow the pattern, or set path or glob, to see the rest]"
-            )
-        return _with_note("".join(line + "\n" for line in shown), note)
+        return _listing(
+            matches,
+            self.max_chars,
+            "matches; narrow the pattern, or set path or glob, to see the rest",
+            note,
+        )
 
     def glob(self, pattern: str, path: str = ".") -> str:
         start = self._resolve(path)
@@ -147,21 +142,21 @@ class _Files:
             raise ToolError(
                 f"{path!r} is not a folder. Leave path out to search the whole base directory."
             )
-        matches_name = _glob_matcher(pattern)
-        found = [
-            self._rel(file) for file in self._walk(start) if matches_name(file, start, self.root)
-        ]
+        # Имя каталога вместо шаблона — просьба показать его содержимое.
+        named = pattern.strip().rstrip("/")
+        if named and not set(named) & set("*?["):
+            folder = Path(os.path.realpath(start / named))
+            if folder.is_dir() and self._inside(folder):
+                start, pattern = folder, "**"
+
+        accepts = _glob_matcher(pattern, start, self.root)
+        found = [self._rel(file) for file in self._walk(start) if accepts(file)]
         if not found:
             return f"No files match {pattern!r}."
-        found.sort(key=lambda rel: (_nfc(rel).casefold(), rel))
-        shown = _fit(found, self.budget)
-        note = ""
-        if len(shown) < len(found):
-            note = (
-                f"[showing the first {len(shown)} of {len(found)} files; "
-                "use a narrower pattern or set path to see the rest]"
-            )
-        return _with_note("".join(line + "\n" for line in shown), note)
+        found.sort(key=_alphabetical)
+        return _listing(
+            found, self.max_chars, "files; use a narrower pattern or set path to see the rest"
+        )
 
     def edit(self, path: str, old_string: str, new_string: str) -> str:
         target = self._resolve(path)
@@ -181,8 +176,14 @@ class _Files:
             raise ToolError("old_string and new_string are the same, so nothing would change.")
 
         rel = self._rel(target)
-        text = self._read_text(target, path)
-        count = text.count(old_string)
+        text = self._read_text(target)
+        if old_string not in text:
+            # Фрагмент из результата поиска может отличаться от файла формой Юникода.
+            for normalize in (_nfc, _nfd):
+                if normalize(old_string) in text:
+                    old_string, new_string = normalize(old_string), normalize(new_string)
+                    break
+        count = _count_occurrences(text, old_string)
         if count == 0:
             raise ToolError(
                 f"old_string was not found in {rel}. Read the file again and copy the "
@@ -207,10 +208,15 @@ class _Files:
                     )
                 warning = f"\nWarning: the format of {rel} has problems:{listed}"
 
+        # Файл, помеченный только для чтения, не меняем, хотя переименование это позволяет.
         if not os.access(target, os.W_OK):
             raise ToolError(f"{rel} is read-only and cannot be changed.")
-        _write_atomic(target, new_text)
-        return f"Edited {rel}: replaced {_count_lines(old_string)} line(s) with " + (
+        try:
+            _write_atomic(target, new_text)
+        except OSError as error:
+            raise ToolError(f"{rel} cannot be changed: {error.strerror or error}.") from None
+        return (
+            f"Edited {rel}: replaced {_count_lines(old_string)} line(s) with "
             f"{_count_lines(new_string)} line(s).{warning}"
         )
 
@@ -219,28 +225,34 @@ class _Files:
     def _resolve(self, path: str) -> Path:
         """Путь внутри корня. `..`, абсолютные пути и симлинки наружу отклоняются."""
         resolved = Path(os.path.realpath(self.root / path))
-        if resolved != self.root and self.root not in resolved.parents:
+        if not self._inside(resolved):
             raise ToolError(
                 f"Path {path!r} is outside the base directory. Use a path relative to the "
-                "base root, for example 'notes/file.md'."
+                "base directory, for example 'notes/file.md'."
             )
         return resolved
+
+    def _inside(self, real_path: Path) -> bool:
+        return real_path == self.root or self.root in real_path.parents
 
     def _rel(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix() if path != self.root else "."
 
-    def _read_text(self, target: Path, path: str) -> str:
+    def _read_text(self, target: Path) -> str:
+        rel = self._rel(target)
         try:
             return target.read_bytes().decode("utf-8")
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             raise ToolError(
-                f"File {path!r} does not exist. Use glob to find files by name."
+                f"File {rel!r} does not exist. Use glob to find files by name."
             ) from None
         except UnicodeDecodeError:
-            raise ToolError(f"{path!r} is not a UTF-8 text file and cannot be read.") from None
+            raise ToolError(f"{rel!r} is not a UTF-8 text file and cannot be read.") from None
+        except OSError as error:
+            raise ToolError(f"{rel!r} cannot be read: {error.strerror or error}.") from None
 
     def _walk(self, start: Path) -> Iterator[Path]:
-        """Файлы под `start`. Имена с точки и симлинки наружу пропускаются."""
+        """Файлы под `start`. Имена с точки пропускаются, в том числе за симлинком."""
         if start.is_file():
             yield start
             return
@@ -250,13 +262,17 @@ class _Files:
                 file = Path(folder, name)
                 if name.startswith(".") or not file.is_file():
                     continue
-                if file.is_symlink():
-                    real = Path(os.path.realpath(file))
-                    if self.root not in real.parents:
-                        continue
+                if file.is_symlink() and not self._searchable(Path(os.path.realpath(file))):
+                    continue
                 yield file
 
-    def _search(self, files: Sequence[Path], regex: re.Pattern[str]) -> list[str]:
+    def _searchable(self, real_path: Path) -> bool:
+        """Цель симлинка лежит внутри корня и не в скрытом каталоге."""
+        return self._inside(real_path) and not any(
+            part.startswith(".") for part in real_path.relative_to(self.root).parts
+        )
+
+    def _search(self, files: Sequence[Path], regexes: Sequence[re.Pattern[str]]) -> list[str]:
         matches: list[str] = []
         for file in files:
             try:
@@ -264,9 +280,9 @@ class _Files:
             except (OSError, UnicodeDecodeError):
                 continue
             rel = self._rel(file)
-            for number, line in enumerate(text.split("\n"), start=1):
-                if regex.search(_nfc(line)):
-                    shown = line.rstrip("\r")
+            for number, line in enumerate(_split_lines(text), start=1):
+                shown = line.rstrip("\r\n")
+                if any(regex.search(_nfc(shown)) for regex in regexes):
                     if len(shown) > _GREP_LINE_CHARS:
                         shown = shown[:_GREP_LINE_CHARS] + "…"
                     matches.append(f"{rel}:{number}:{shown}")
@@ -278,6 +294,15 @@ class _Files:
 
 def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
+
+
+def _nfd(text: str) -> str:
+    return unicodedata.normalize("NFD", text)
+
+
+def _alphabetical(rel_path: str) -> tuple[str, str]:
+    """Ключ сортировки без учёта регистра; «ё» идёт сразу после «е», как в алфавите."""
+    return _nfc(rel_path).casefold().replace("ё", "е\U0010ffff"), rel_path
 
 
 def _split_lines(text: str) -> list[str]:
@@ -293,6 +318,16 @@ def _count_lines(text: str) -> int:
     return len(_split_lines(text))
 
 
+def _count_occurrences(text: str, fragment: str) -> int:
+    """Число вхождений с учётом пересекающихся: «\\n\\n» в «\\n\\n\\n» встречается дважды."""
+    count = 0
+    index = text.find(fragment)
+    while index != -1:
+        count += 1
+        index = text.find(fragment, index + 1)
+    return count
+
+
 def _with_note(body: str, note: str) -> str:
     if not note:
         return body
@@ -301,19 +336,21 @@ def _with_note(body: str, note: str) -> str:
     return body + note
 
 
-def _fit(lines: Sequence[str], budget: int) -> list[str]:
-    """Начало списка, которое вместе с переводами строк помещается в потолок."""
+def _listing(lines: Sequence[str], max_chars: int, rest_advice: str, note: str = "") -> str:
+    """Список по строке на элемент; не поместившийся хвост заменяется пометкой с общим числом."""
     shown: list[str] = []
     used = 0
     for line in lines:
         used += len(line) + 1
-        if used > budget:
+        if used > max_chars:
             break
         shown.append(line)
-    return shown
+    if len(shown) < len(lines):
+        note = f"[showing the first {len(shown)} of {len(lines)} {rest_advice}]"
+    return _with_note("".join(line + "\n" for line in shown), note)
 
 
-def _glob_matcher(pattern: str) -> Callable[[Path, Path, Path], bool]:
+def _glob_matcher(pattern: str, start: Path, root: Path) -> Callable[[Path], bool]:
     """Шаблон без `/` сравнивается с именем файла, с `/` — с путём от каталога поиска."""
     cleaned = _nfc(pattern.strip())
     while cleaned.startswith("./"):
@@ -322,7 +359,7 @@ def _glob_matcher(pattern: str) -> Callable[[Path, Path, Path], bool]:
     regex = re.compile(_glob_to_regex(cleaned), re.IGNORECASE)
     by_name = "/" not in cleaned
 
-    def matches(file: Path, start: Path, root: Path) -> bool:
+    def accepts(file: Path) -> bool:
         if by_name:
             return regex.fullmatch(_nfc(file.name)) is not None
         # Модель может отсчитать путь и от каталога поиска, и от корня — принимаем оба.
@@ -331,7 +368,7 @@ def _glob_matcher(pattern: str) -> Callable[[Path, Path, Path], bool]:
             for origin in (start, root)
         )
 
-    return matches
+    return accepts
 
 
 def _glob_to_regex(pattern: str) -> str:
@@ -383,7 +420,7 @@ def _write_atomic(target: Path, text: str) -> None:
 
 # --- описания для модели -------------------------------------------------------------------
 
-_PATH_NOTE = "Path relative to the base root, for example 'notes/file.md'."
+_PATH_NOTE = "Path relative to the base directory, for example 'notes/file.md'."
 
 _READ_DESCRIPTION = (
     "Read a text file. Returns the text of the file exactly as it is stored. "
@@ -417,7 +454,7 @@ _GREP_PARAMETERS = {
         "pattern": {"type": "string", "description": "Text or regular expression to find."},
         "path": {
             "type": "string",
-            "description": "Folder or single file to search in, relative to the base root.",
+            "description": "Folder or single file to search in, relative to the base directory.",
         },
         "glob": {
             "type": "string",
@@ -444,7 +481,7 @@ _GLOB_PARAMETERS = {
         "pattern": {"type": "string", "description": "File name pattern, for example '*.md'."},
         "path": {
             "type": "string",
-            "description": "Folder to search in, relative to the base root.",
+            "description": "Folder to search in, relative to the base directory.",
         },
     },
     "required": ["pattern"],

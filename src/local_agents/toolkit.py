@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -52,22 +53,25 @@ class Toolbox:
         ]
 
     def call(self, name: str, arguments: str | Mapping[str, Any] | None) -> ToolResult:
-        tool = self._tools.get(name)
+        tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
             available = ", ".join(self._tools)
-            return ToolResult(f"Unknown tool {name!r}. Available tools: {available}.", True)
+            return ToolResult(
+                f"Unknown tool {_show(name)}. Available tools: {available}.", is_error=True
+            )
         try:
-            return ToolResult(tool.run(**_bind(tool, _parse(arguments))), False)
+            return ToolResult(tool.run(**_bind(tool, _parse(arguments))), is_error=False)
         except ToolError as error:
-            return ToolResult(str(error), True)
-        except Exception as error:  # noqa: BLE001 — сбой tool не должен ронять цикл агента
-            return ToolResult(f"{name} failed: {type(error).__name__}: {error}", True)
+            return ToolResult(str(error), is_error=True)
+        except Exception as error:
+            # Сбой внутри tool не должен ронять цикл агента: модель получает его текстом.
+            return ToolResult(f"{name} failed: {type(error).__name__}: {error}", is_error=True)
 
 
 def _parse(arguments: str | Mapping[str, Any] | None) -> dict[str, Any]:
     value: Any = arguments
-    # Локальные модели иногда кодируют аргументы в JSON дважды: строка внутри строки.
-    for _ in range(3):
+    # Два прохода: локальные модели иногда кодируют аргументы в JSON дважды.
+    for _ in range(2):
         if not isinstance(value, str):
             break
         if not value.strip():
@@ -104,10 +108,11 @@ def _bind(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
 
 _TYPE_NAMES = {
     "integer": "an integer",
-    "number": "a number",
     "boolean": "a boolean (true or false)",
     "string": "a string",
 }
+_NO_CONVERSION = object()
+_PLAIN_INTEGER = re.compile(r"[+-]?[0-9]+")
 
 
 def _coerce(key: str, expected: Any, value: Any) -> Any:
@@ -117,30 +122,16 @@ def _coerce(key: str, expected: Any, value: Any) -> Any:
     return converted
 
 
-_NO_CONVERSION = object()
-
-
 def _convert(expected: Any, value: Any) -> Any:
+    """Значение, приведённое к типу схемы, или `_NO_CONVERSION`. Прочие типы схемы не трогаем."""
     is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
     if expected == "integer":
         if isinstance(value, int) and is_number:
             return value
         if isinstance(value, float) and value.is_integer():
             return int(value)
-        if isinstance(value, str):
-            try:
-                return int(value.strip())
-            except ValueError:
-                return _NO_CONVERSION
-        return _NO_CONVERSION
-    if expected == "number":
-        if is_number:
-            return value
-        if isinstance(value, str):
-            try:
-                return float(value.strip())
-            except ValueError:
-                return _NO_CONVERSION
+        if isinstance(value, str) and _PLAIN_INTEGER.fullmatch(value.strip()):
+            return int(value)
         return _NO_CONVERSION
     if expected == "boolean":
         if isinstance(value, bool):
@@ -158,5 +149,6 @@ def _convert(expected: Any, value: Any) -> Any:
 
 
 def _show(value: Any) -> str:
+    """Значение так, как его прислала модель, — для текста ошибки."""
     text = json.dumps(value, ensure_ascii=False, default=str)
     return text if len(text) <= 80 else text[:77] + "..."
