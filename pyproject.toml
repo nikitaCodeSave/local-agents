@@ -25,6 +25,11 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
+[tool.ruff.lint.isort]
+# Иначе ruff считает пакет сторонним, пока модуля нет, и приёмочные тесты, написанные до кода,
+# после сборки падают на порядке импортов.
+known-first-party = ["local_agents"]
+
 [tool.pyright]
 include = ["src", "tests"]
 venvPath = "."

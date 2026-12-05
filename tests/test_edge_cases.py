@@ -117,6 +117,18 @@ def test_search_skips_symlink_into_hidden_folder(root: Path) -> None:
     assert "link.md" not in box(root).call("glob", {"pattern": "*.md"}).text
 
 
+def test_search_skips_symlinks_leading_outside_the_root(root: Path, tmp_path: Path) -> None:
+    outside = write(tmp_path / "outside" / "o.md", "outside-marker\n")
+    (root / "link.md").symlink_to(outside)
+    (root / "folder").symlink_to(outside.parent, target_is_directory=True)
+
+    for name, arguments in (("grep", {"pattern": "outside-marker"}), ("glob", {"pattern": "*"})):
+        result = box(root).call(name, arguments)
+        assert not result.is_error
+        assert "link.md" not in result.text
+        assert "o.md" not in result.text
+
+
 @pytest.mark.parametrize("pattern", ["people", "people/"])
 def test_glob_with_folder_name_lists_the_folder(root: Path, pattern: str) -> None:
     """Ошибка `read` на каталоге советует `glob`; имя каталога в шаблоне должно сработать."""
