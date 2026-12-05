@@ -1,0 +1,28 @@
+# local-agents
+<!-- harness -->
+
+Локальный агентный функционал: инструменты (tools) для локальных LLM, которые расширяют то, что
+агенты могут делать в системе, — чтобы они совершали больше действий и доводили задачи до конца.
+Готово — новое действие агента проверено тестом.
+
+## Commands
+
+```bash
+uv sync                                                # установка
+uv run pytest                                          # все тесты; один: uv run pytest tests/test_x.py::test_y
+uv run ruff check . && uv run ruff format --check .    # lint / format
+uv run pyright                                         # typecheck
+```
+
+Стек выбран (Python + uv, pytest, ruff, pyright), но кода ещё нет: `pyproject.toml` создаёт
+первая фича, до неё эти команды не запускаются. Проверка всего репозитория — эти команды
+завершаются с кодом 0; локально — по просьбе владельца, в CI — когда CI появится.
+
+## Boundaries
+
+- **Always:** обновлять тест или схему tool'а, которых касается изменение ·
+  harness observations go to the kit's repository (/harness:wrap files them)
+- **Ask first:** новый CI job · новый класс медленных тестов (Docker, сеть, прогоны с живой
+  моделью, браузерный end-to-end)
+- **Never:** force-push · `git reset --hard` — продублировано в `.claude/settings.json`
+- Доступ к файлам и секретам этой машины не ограничен — решение владельца.
