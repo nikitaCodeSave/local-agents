@@ -1,9 +1,10 @@
 """Слой Контактов: всё, что знает формат файла Контакта.
 
-Проверка формата, которую получают файловые tools, три своих tools — завести Контакт, добавить
-Запись журнала, удалить Контакт — и реестр из семи tools для каталога Базы. Формат файла —
-`docs/adr/0001-contact-is-one-markdown-file.md`. Тексты для модели — на английском; названия
-разделов и ключи в файле — русские.
+Вид файла (`Contact`, `read_contact`, имя файла, запись дня рождения) — им пользуются и tools,
+и импорт. Проверка формата, которую получают файловые tools. Три своих tools — завести Контакт,
+добавить Запись журнала, удалить Контакт — и реестр из семи tools для каталога Базы. Формат
+файла — `docs/adr/0001-contact-is-one-markdown-file.md`. Тексты для модели — на английском;
+названия разделов и ключи в файле — русские.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import os
 import re
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,12 @@ from local_agents.toolkit import Tool, ToolError
 
 SECTIONS = ("Контактные данные", "Факты", "Журнал")
 _CONTACT_DATA, _FACTS, _JOURNAL = SECTIONS
+_PHONE_KEY, _EMAIL_KEY, _BIRTHDAY_KEY = "телефон", "email", "день рождения"
+# Строка Контактных данных: `- ключ: значение` или `- ключ (пометка): значение`. Владелец
+# пишет её и руками: другой маркер списка, заглавная буква, пробелы — не помеха.
+_DATA_LINE = re.compile(r"[-*]\s*([^:(]+?)\s*(?:\((.*?)\))?\s*:\s*(.*)")
+_BIRTHDAY_WITHOUT_YEAR = re.compile(r"--(\d{2})-?(\d{2})")
+_LEAP_YEAR = 2000  # в нём есть 29 февраля
 
 BASE_INSTRUCTIONS = """\
 База Контактов — каталог с файлами Markdown, по одному файлу на Контакт. Файл назван по имени \
@@ -57,6 +65,7 @@ BASE_INSTRUCTIONS = """\
 каждый один раз и в этом порядке, даже пустые.
 - Контактные данные — строки «- ключ: значение». Телефон пишется слитно, с кодом страны: \
 +79161234567.
+- День рождения пишется как ГГГГ-ММ-ДД; если год неизвестен — как --ММ-ДД.
 - Факт — текущее знание о Контакте, одна строка списка. Когда знание меняется, Факт правят \
 на месте, а не дописывают рядом новый.
 - Запись журнала — датированная заметка: что обсудили или что произошло. Она стоит под \
@@ -72,6 +81,99 @@ BASE_INSTRUCTIONS = """\
 new_string.
 - Удалить Контакт целиком: delete_contact.
 """
+
+
+@dataclass(frozen=True)
+class Contact:
+    """Контакт так, как он записывается в новый файл: без Журнала."""
+
+    name: str
+    phones: tuple[tuple[str, str], ...] = ()  # (номер в едином виде, пометка или "")
+    emails: tuple[str, ...] = ()
+    birthday: str = ""
+    facts: tuple[str, ...] = ()
+
+    def text(self) -> str:
+        """Текст файла Контакта с пустым Журналом. Каждое значение занимает одну строку."""
+        data_lines = [
+            f"- {_PHONE_KEY} ({one_line(label)}): {one_line(number)}"
+            if label
+            else f"- {_PHONE_KEY}: {one_line(number)}"
+            for number, label in self.phones
+        ]
+        data_lines += [f"- {_EMAIL_KEY}: {one_line(email)}" for email in self.emails]
+        if self.birthday:
+            data_lines.append(f"- {_BIRTHDAY_KEY}: {one_line(self.birthday)}")
+        lines = [
+            f"# {one_line(self.name)}",
+            "",
+            f"## {_CONTACT_DATA}",
+            *data_lines,
+            "",
+            f"## {_FACTS}",
+            *(f"- {one_line(fact)}" for fact in self.facts),
+            "",
+            f"## {_JOURNAL}",
+            "",
+        ]
+        return "\n".join(lines)
+
+
+def read_contact(text: str) -> Contact:
+    """Имя, Контактные данные и Факты из текста файла Контакта; чего нет в файле — пусто."""
+    lines = [line.rstrip() for line in _nfc(text).split("\n")]
+    first = next((line for line in lines if line), "")
+    phones: list[tuple[str, str]] = []
+    emails: list[str] = []
+    birthday = ""
+    for line in _section_body(lines, _CONTACT_DATA):
+        entry = _DATA_LINE.fullmatch(line)
+        if entry is None:
+            continue
+        key, label, value = entry.group(1).lower(), entry.group(2) or "", entry.group(3).strip()
+        if key == _PHONE_KEY:
+            phones.append((value, label))
+        elif key == _EMAIL_KEY:
+            emails.append(value)
+        elif key == _BIRTHDAY_KEY:
+            birthday = value
+    facts = [line[2:].strip() for line in _section_body(lines, _FACTS) if line.startswith("- ")]
+    return Contact(
+        name=first[2:].strip() if first.startswith("# ") else "",
+        phones=tuple(phones),
+        emails=tuple(emails),
+        birthday=birthday,
+        facts=tuple(facts),
+    )
+
+
+def contact_file_name(name: str, clarification: str = "") -> str:
+    """Имя файла Контакта: по имени, тёзки — с Уточнением в скобках."""
+    return f"{name} ({clarification}).md" if clarification else f"{name}.md"
+
+
+def birthday_as_stored(text: str) -> str | None:
+    """День рождения в том виде, в каком он лежит в файле; `None`, если это не дата.
+
+    `ГГГГ-ММ-ДД`, а когда год неизвестен — `--ММ-ДД`. Принимаются ещё `ДД.ММ.ГГГГ` и `--ММДД`.
+    """
+    text = text.strip()
+    without_year = _BIRTHDAY_WITHOUT_YEAR.fullmatch(text)
+    if without_year is not None:
+        month, day = (int(part) for part in without_year.groups())
+        known = _calendar_date(_LEAP_YEAR, month, day)
+        return known.strftime("--%m-%d") if known else None
+    full = _given_date(text)
+    return full.isoformat() if full else None
+
+
+def is_namesake_file(file_name: str, name: str) -> bool:
+    """Файл назван по этому имени — с Уточнением или без; регистр и форма Юникода не важны."""
+    key, wanted = name_key(file_name), name_key(name)
+    if not _is_markdown(key):
+        return False
+    stem = key[: -len(".md")]
+    return stem == wanted or (stem.startswith(f"{wanted} (") and stem.endswith(")"))
 
 
 def check_contact_format(path: str, text: str) -> list[str]:
@@ -160,7 +262,7 @@ class _Contacts:
         birthday: str = "",
         facts: Any = None,
     ) -> str:
-        name = _one_line(name)
+        name = one_line(name)
         if not name:
             raise ToolError("name is empty. Pass the full name of the person.")
         if "/" in name or "\x00" in name or name.startswith("."):
@@ -168,29 +270,32 @@ class _Contacts:
                 f"name {name!r} cannot be used as a file name: it must not contain '/' "
                 "or start with a dot."
             )
-        clarification = _one_line(clarification)
+        clarification = one_line(clarification)
         if clarification.startswith("(") and clarification.endswith(")"):
             clarification = clarification[1:-1].strip()
         if "/" in clarification or "\x00" in clarification:
             raise ToolError(f"clarification {clarification!r} must not contain '/'.")
 
-        data_lines = [_phone_line(item) for item in _items("phones", phones, _LIST_SEPARATORS)]
-        data_lines += [_email_line(item) for item in _items("emails", emails, _LIST_SEPARATORS)]
-        if birthday.strip():
-            born = _given_date(birthday)
-            if born is None:
-                raise ToolError(
-                    f"birthday {birthday!r} is not a calendar date. Pass it as YYYY-MM-DD."
-                )
-            data_lines.append(f"- день рождения: {born.isoformat()}")
-        fact_lines = [
-            f"- {fact}"
-            for item in _items("facts", facts, "\n")
-            for line in item.split("\n")
-            if (fact := _fact(line))
-        ]
+        born = birthday_as_stored(birthday) if birthday.strip() else ""
+        if born is None:
+            raise ToolError(
+                f"birthday {birthday!r} is not a calendar date. Pass it as YYYY-MM-DD, "
+                "or as --MM-DD when the year is unknown."
+            )
+        contact = Contact(
+            name=name,
+            phones=tuple(_phone(item) for item in _items("phones", phones, _LIST_SEPARATORS)),
+            emails=tuple(_email(item) for item in _items("emails", emails, _LIST_SEPARATORS)),
+            birthday=born,
+            facts=tuple(
+                fact
+                for item in _items("facts", facts, "\n")
+                for line in item.split("\n")
+                if (fact := clean_fact(line))
+            ),
+        )
 
-        file_name = f"{name} ({clarification}).md" if clarification else f"{name}.md"
+        file_name = contact_file_name(name, clarification)
         namesakes = self._namesakes(name)
         taken = any(_same_name(existing, file_name) for existing in namesakes)
         if namesakes and (taken or not clarification):
@@ -202,22 +307,8 @@ class _Contacts:
                 "the list, for example the job or the city."
             )
 
-        text = "\n".join(
-            [
-                f"# {name}",
-                "",
-                f"## {_CONTACT_DATA}",
-                *data_lines,
-                "",
-                f"## {_FACTS}",
-                *fact_lines,
-                "",
-                f"## {_JOURNAL}",
-                "",
-            ]
-        )
         try:
-            create_atomic(self.root.path / file_name, text)
+            create_atomic(self.root.path / file_name, contact.text())
         except FileExistsError:
             raise ToolError(
                 f"{file_name} already exists. Call create_contact again with a clarification."
@@ -300,8 +391,6 @@ class _Contacts:
 
     def _namesakes(self, name: str) -> list[str]:
         """Файлы в корне Базы с именем `<имя>.md` или `<имя> (<уточнение>).md`."""
-        wanted = _name_key(name)
-        found: list[str] = []
         try:
             names = os.listdir(self.root.path)
         except OSError as error:
@@ -309,14 +398,12 @@ class _Contacts:
                 f"The base directory cannot be read: {error.strerror or error}. "
                 "Tell the user that the contact was not created."
             ) from None
-        for existing in names:
-            key = _name_key(existing)
-            if existing.startswith(".") or not _is_markdown(existing):
-                continue
-            stem = key[: -len(".md")]
-            if stem == wanted or (stem.startswith(f"{wanted} (") and stem.endswith(")")):
-                found.append(existing)
-        return sorted(found, key=_name_key)
+        found = [
+            existing
+            for existing in names
+            if not existing.startswith(".") and is_namesake_file(existing, name)
+        ]
+        return sorted(found, key=name_key)
 
 
 # --- вспомогательное -----------------------------------------------------------------------
@@ -339,16 +426,16 @@ def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
-def _name_key(name: str) -> str:
-    """Ключ сравнения имён: без учёта регистра и формы Юникода."""
-    return _nfc(name).casefold()
+def name_key(name: str) -> str:
+    """Ключ сравнения имён: без учёта регистра, формы Юникода и лишних пробелов."""
+    return one_line(name).casefold()
 
 
 def _same_name(left: str, right: str) -> bool:
-    return _name_key(left) == _name_key(right)
+    return name_key(left) == name_key(right)
 
 
-def _one_line(text: str) -> str:
+def one_line(text: str) -> str:
     """Текст в NFC, без пробелов по краям, с одним пробелом между словами."""
     return " ".join(_nfc(text).split())
 
@@ -364,6 +451,12 @@ def _heading_indexes(lines: list[str], section: str) -> list[int]:
         for index, line in enumerate(lines)
         if line.startswith("## ") and line[3:].strip() == section
     ]
+
+
+def _section_body(lines: list[str], section: str) -> list[str]:
+    """Строки первого раздела `## <section>` без его заголовка; раздела нет — пусто."""
+    starts = _heading_indexes(lines, section)
+    return lines[starts[0] + 1 : _section_end(lines, starts[0])] if starts else []
 
 
 def _section_end(lines: list[str], start: int) -> int:
@@ -439,8 +532,8 @@ def _items(parameter: str, value: Any, separators: str) -> list[str]:
     return items
 
 
-def _phone_line(item: str) -> str:
-    """Строка Контактных данных из элемента `phones`: номер и, если есть, пометка при нём."""
+def _phone(item: str) -> tuple[str, str]:
+    """Номер в едином виде и пометка при нём из элемента `phones`."""
     # Номер — тот кусок, где больше цифр: цифра может стоять и в пометке («рабочий 2»).
     numbers = sorted(_PHONE_NUMBER.finditer(item), key=lambda match: _digit_count(match.group()))
     number = None
@@ -457,25 +550,25 @@ def _phone_line(item: str) -> str:
     for word in _PHONE_WORDS:
         if label.casefold().startswith(word):
             label = label[len(word) :].strip(_LABEL_EDGES)
-    label = _one_line(label)
-    return f"- телефон ({label}): {number}" if label else f"- телефон: {number}"
+    label = one_line(label)
+    return number, label
 
 
 def _digit_count(text: str) -> int:
     return sum(char.isdigit() for char in text)
 
 
-def _email_line(item: str) -> str:
+def _email(item: str) -> str:
     if re.fullmatch(r"[^\s@]+@[^\s@]+", item) is None:
         raise ToolError(
             f"emails item {item!r} is not an email address. Pass one address per item, "
             "for example 'name@example.com'."
         )
-    return f"- email: {item}"
+    return item
 
 
-def _fact(line: str) -> str:
-    """Текст Факта без маркера списка, который модель могла поставить сама."""
+def clean_fact(line: str) -> str:
+    """Текст Факта одной строкой, без маркера списка, который мог стоять в исходном тексте."""
     line = _nfc(line).strip()
     marker = _LIST_MARKER.match(line)
     return line[marker.end() :].strip() if marker else line
@@ -549,7 +642,10 @@ _CREATE_PARAMETERS = {
             "items": {"type": "string"},
             "description": "Email addresses, one per item.",
         },
-        "birthday": {"type": "string", "description": "Date of birth as YYYY-MM-DD."},
+        "birthday": {
+            "type": "string",
+            "description": "Date of birth as YYYY-MM-DD; --MM-DD when the year is unknown.",
+        },
         "facts": {
             "type": "array",
             "items": {"type": "string"},
