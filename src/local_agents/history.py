@@ -127,7 +127,8 @@ class History:
         try:
             self._git("add", "--all")
             self._commit(_subject(label, changed), kind)
-        except _GitFailure:
+        except BaseException:
+            # И сбой git, и прерывание владельцем: файлы изменены, а коммита нет.
             if kind is _Kind.CHANGE:
                 self._unrecorded = label
             raise

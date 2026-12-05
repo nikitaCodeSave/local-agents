@@ -3,7 +3,9 @@ name = "local-agents"
 version = "0.1.0"
 description = "Инструменты (tools) для локальных LLM"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "openai>=1.40",
+]
 
 [project.scripts]
 contacts = "local_agents.cli:main"

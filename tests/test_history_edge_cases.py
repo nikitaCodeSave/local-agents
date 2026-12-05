@@ -349,3 +349,30 @@ def test_owner_commit_with_unusual_message_does_not_break_undo(root: Path) -> No
 
     assert history.undo() == "create_contact: Иванов Пётр"
     assert not file.exists()
+
+
+@needs_git
+def test_agent_change_interrupted_at_its_commit_is_still_undone_as_agent_change(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl+C пришёлся на запись коммита: изменение позже записано как Изменение агента."""
+    history = History(root)
+    tools = box(root, history)
+    assert not tools.call("create_contact", {"name": "Первый Контакт"}).is_error
+    real_run = subprocess.run
+
+    def interrupted_commit(command: list[str], **options: object) -> object:
+        if "commit" in command:
+            monkeypatch.setattr(subprocess, "run", real_run)
+            raise KeyboardInterrupt
+        return real_run(command, **options)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(subprocess, "run", interrupted_commit)
+    with pytest.raises(KeyboardInterrupt):
+        tools.call("create_contact", {"name": "Второй Контакт"})
+    assert not tools.call("create_contact", {"name": "Третий Контакт"}).is_error
+
+    assert "Третий Контакт" in history.undo()
+    assert "Второй Контакт" in history.undo()
+
+    assert sorted(path.name for path in root.glob("*.md")) == ["Первый Контакт.md"]

@@ -75,7 +75,8 @@ BASE_INSTRUCTIONS = """\
 - Найти Контакт: grep ищет по тексту внутри файлов (имя, слово из Фактов, телефон — десять \
 цифр номера подряд, без кода и пробелов), glob — по имени файла.
 - Прочитать Контакт: read. Перед правкой прочитай файл.
-- Завести Контакт: create_contact. Сначала убедись поиском, что такого Контакта ещё нет.
+- Завести Контакт: create_contact. Сначала убедись поиском, что такого Контакта ещё нет. \
+Телефон передавай так, как его назвал владелец, цифра в цифру: к единому виду его приведёт tool.
 - Изменить Факты, Контактные данные или имя в заголовке: edit, замена точного фрагмента.
 - Добавить Запись журнала: add_journal_entry. Удалить неактуальную запись: edit с пустым \
 new_string.
@@ -633,7 +634,8 @@ _CREATE_PARAMETERS = {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Phone numbers in any notation, one per item. "
+                "Phone numbers exactly as the user gave them, digit for digit, one per item; "
+                "the tool brings them to one form itself. "
                 "A label may go first: 'work: +7 495 765-43-21'."
             ),
         },
