@@ -1,0 +1,475 @@
+"""Общие файловые tools для локальной модели: `read`, `grep`, `glob`, `edit`.
+
+Работают только внутри корневого каталога, который получают параметром, и ничего не знают
+о том, что в нём лежит. Каждый вызов самодостаточен: читает диск в момент вызова и не помнит
+прежних вызовов. Тексты для модели — на английском: кириллица стоит больше токенов.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import stat
+import tempfile
+import unicodedata
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
+
+from local_agents.toolkit import Tool, ToolError
+
+# (относительный путь, полный текст) -> список проблем; пусто = формат цел
+FormatCheck = Callable[[str, str], Sequence[str]]
+
+_GREP_LINE_CHARS = 300
+
+
+def file_tools(
+    root: str | Path,
+    *,
+    max_result_chars: int = 12_000,
+    check: FormatCheck | None = None,
+) -> list[Tool]:
+    files = _Files(Path(os.path.realpath(root)), max_result_chars, check)
+    return [
+        Tool("read", _READ_DESCRIPTION, _READ_PARAMETERS, files.read),
+        Tool("grep", _GREP_DESCRIPTION, _GREP_PARAMETERS, files.grep),
+        Tool("glob", _GLOB_DESCRIPTION, _GLOB_PARAMETERS, files.glob),
+        Tool("edit", _EDIT_DESCRIPTION, _EDIT_PARAMETERS, files.edit),
+    ]
+
+
+class _Files:
+    def __init__(self, root: Path, budget: int, check: FormatCheck | None) -> None:
+        self.root = root
+        self.budget = budget
+        self.check = check
+
+    # --- tools -------------------------------------------------------------------------
+
+    def read(self, path: str, offset: int = 1, limit: int | None = None) -> str:
+        target = self._resolve(path)
+        if target.is_dir():
+            raise ToolError(f"{path!r} is a folder, not a file. Use glob to list the files in it.")
+        lines = _split_lines(self._read_text(target, path))
+        total = len(lines)
+        if total == 0:
+            return "[the file is empty]"
+        first = max(offset, 1)
+        if first > total:
+            raise ToolError(
+                f"offset {offset} is beyond the end of the file: "
+                f"{self._rel(target)} has {total} lines."
+            )
+        end = total if limit is None or limit < 1 else min(total, first - 1 + limit)
+
+        shown: list[str] = []
+        used = 0
+        index = first - 1
+        while index < end and used + len(lines[index]) <= self.budget:
+            shown.append(lines[index])
+            used += len(lines[index])
+            index += 1
+
+        if index == end:
+            body = "".join(shown)
+            if end == total:
+                return body
+            return _with_note(
+                body, f"[lines {first}-{end} of {total}; continue with offset={end + 1}]"
+            )
+        if shown:
+            return _with_note(
+                "".join(shown),
+                f"[lines {first}-{index} of {total}, the result limit is reached; "
+                f"continue with offset={index + 1}]",
+            )
+        # Одна строка длиннее потолка: показываем её начало и идём дальше.
+        cut = lines[index].rstrip("\n")[: max(self.budget - 1, 0)]
+        rest = (
+            f"continue with offset={index + 2}"
+            if index + 1 < total
+            else "it is the last line of the file"
+        )
+        return _with_note(
+            cut,
+            f"[line {index + 1} of {total} is too long and is shown cut to {len(cut)} "
+            f"characters; {rest}]",
+        )
+
+    def grep(
+        self,
+        pattern: str,
+        path: str = ".",
+        glob: str | None = None,
+        ignore_case: bool = True,
+    ) -> str:
+        start = self._resolve(path)
+        if not start.exists():
+            raise ToolError(f"{path!r} does not exist. Use glob to see which files exist.")
+        name_filter = _glob_matcher(glob) if glob else None
+        base = start if start.is_dir() else start.parent
+        files = [
+            file
+            for file in self._walk(start)
+            if name_filter is None or name_filter(file, base, self.root)
+        ]
+
+        flags = re.IGNORECASE if ignore_case else 0
+        needle = _nfc(pattern)
+        literal = re.compile(re.escape(needle), flags)
+        note = ""
+        try:
+            matches = self._search(files, re.compile(needle, flags))
+        except re.error:
+            matches = self._search(files, literal)
+            note = "[the pattern is not a valid regular expression, so it was searched as text]"
+        else:
+            # «(495) 765» — валидное выражение, но ищут им обычно именно этот текст.
+            if not matches and literal.pattern != needle:
+                matches = self._search(files, literal)
+                if matches:
+                    note = "[no matches as a regular expression; these match it as plain text]"
+        if not matches:
+            return f"No matches found for {pattern!r}."
+
+        shown = _fit(matches, self.budget)
+        if len(shown) < len(matches):
+            note = (
+                f"[showing the first {len(shown)} of {len(matches)} matches; "
+                "narrow the pattern, or set path or glob, to see the rest]"
+            )
+        return _with_note("".join(line + "\n" for line in shown), note)
+
+    def glob(self, pattern: str, path: str = ".") -> str:
+        start = self._resolve(path)
+        if not start.is_dir():
+            raise ToolError(
+                f"{path!r} is not a folder. Leave path out to search the whole base directory."
+            )
+        matches_name = _glob_matcher(pattern)
+        found = [
+            self._rel(file) for file in self._walk(start) if matches_name(file, start, self.root)
+        ]
+        if not found:
+            return f"No files match {pattern!r}."
+        found.sort(key=lambda rel: (_nfc(rel).casefold(), rel))
+        shown = _fit(found, self.budget)
+        note = ""
+        if len(shown) < len(found):
+            note = (
+                f"[showing the first {len(shown)} of {len(found)} files; "
+                "use a narrower pattern or set path to see the rest]"
+            )
+        return _with_note("".join(line + "\n" for line in shown), note)
+
+    def edit(self, path: str, old_string: str, new_string: str) -> str:
+        target = self._resolve(path)
+        if target.is_dir():
+            raise ToolError(f"{path!r} is a folder, not a file.")
+        if not target.exists():
+            raise ToolError(
+                f"File {path!r} does not exist. edit changes existing files and cannot "
+                "create one. Use glob to find the file."
+            )
+        if old_string == "":
+            raise ToolError(
+                "old_string is empty. Copy into old_string the exact fragment of the file "
+                "that must be replaced."
+            )
+        if old_string == new_string:
+            raise ToolError("old_string and new_string are the same, so nothing would change.")
+
+        rel = self._rel(target)
+        text = self._read_text(target, path)
+        count = text.count(old_string)
+        if count == 0:
+            raise ToolError(
+                f"old_string was not found in {rel}. Read the file again and copy the "
+                "fragment exactly as it is there, with the same spaces and line breaks."
+            )
+        if count > 1:
+            raise ToolError(
+                f"old_string occurs {count} times in {rel}. Add the neighbouring lines to "
+                "old_string so that it matches exactly one place."
+            )
+        new_text = text.replace(old_string, new_string, 1)
+
+        warning = ""
+        if self.check is not None:
+            problems = list(self.check(rel, new_text))
+            if problems:
+                listed = "".join(f"\n- {problem}" for problem in problems)
+                if not self.check(rel, text):
+                    raise ToolError(
+                        f"The edit was not applied because it would break the format of "
+                        f"{rel}:{listed}\nThe file is unchanged. Fix new_string and try again."
+                    )
+                warning = f"\nWarning: the format of {rel} has problems:{listed}"
+
+        if not os.access(target, os.W_OK):
+            raise ToolError(f"{rel} is read-only and cannot be changed.")
+        _write_atomic(target, new_text)
+        return f"Edited {rel}: replaced {_count_lines(old_string)} line(s) with " + (
+            f"{_count_lines(new_string)} line(s).{warning}"
+        )
+
+    # --- общее -------------------------------------------------------------------------
+
+    def _resolve(self, path: str) -> Path:
+        """Путь внутри корня. `..`, абсолютные пути и симлинки наружу отклоняются."""
+        resolved = Path(os.path.realpath(self.root / path))
+        if resolved != self.root and self.root not in resolved.parents:
+            raise ToolError(
+                f"Path {path!r} is outside the base directory. Use a path relative to the "
+                "base root, for example 'notes/file.md'."
+            )
+        return resolved
+
+    def _rel(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix() if path != self.root else "."
+
+    def _read_text(self, target: Path, path: str) -> str:
+        try:
+            return target.read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            raise ToolError(
+                f"File {path!r} does not exist. Use glob to find files by name."
+            ) from None
+        except UnicodeDecodeError:
+            raise ToolError(f"{path!r} is not a UTF-8 text file and cannot be read.") from None
+
+    def _walk(self, start: Path) -> Iterator[Path]:
+        """Файлы под `start`. Имена с точки и симлинки наружу пропускаются."""
+        if start.is_file():
+            yield start
+            return
+        for folder, folders, names in os.walk(start):
+            folders[:] = sorted(name for name in folders if not name.startswith("."))
+            for name in sorted(names):
+                file = Path(folder, name)
+                if name.startswith(".") or not file.is_file():
+                    continue
+                if file.is_symlink():
+                    real = Path(os.path.realpath(file))
+                    if self.root not in real.parents:
+                        continue
+                yield file
+
+    def _search(self, files: Sequence[Path], regex: re.Pattern[str]) -> list[str]:
+        matches: list[str] = []
+        for file in files:
+            try:
+                text = file.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            rel = self._rel(file)
+            for number, line in enumerate(text.split("\n"), start=1):
+                if regex.search(_nfc(line)):
+                    shown = line.rstrip("\r")
+                    if len(shown) > _GREP_LINE_CHARS:
+                        shown = shown[:_GREP_LINE_CHARS] + "…"
+                    matches.append(f"{rel}:{number}:{shown}")
+        return matches
+
+
+# --- вспомогательное -----------------------------------------------------------------------
+
+
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
+def _split_lines(text: str) -> list[str]:
+    """Строки с их `\\n`; в отличие от `splitlines`, делит только по `\\n`."""
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _count_lines(text: str) -> int:
+    return len(_split_lines(text))
+
+
+def _with_note(body: str, note: str) -> str:
+    if not note:
+        return body
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return body + note
+
+
+def _fit(lines: Sequence[str], budget: int) -> list[str]:
+    """Начало списка, которое вместе с переводами строк помещается в потолок."""
+    shown: list[str] = []
+    used = 0
+    for line in lines:
+        used += len(line) + 1
+        if used > budget:
+            break
+        shown.append(line)
+    return shown
+
+
+def _glob_matcher(pattern: str) -> Callable[[Path, Path, Path], bool]:
+    """Шаблон без `/` сравнивается с именем файла, с `/` — с путём от каталога поиска."""
+    cleaned = _nfc(pattern.strip())
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    regex = re.compile(_glob_to_regex(cleaned), re.IGNORECASE)
+    by_name = "/" not in cleaned
+
+    def matches(file: Path, start: Path, root: Path) -> bool:
+        if by_name:
+            return regex.fullmatch(_nfc(file.name)) is not None
+        # Модель может отсчитать путь и от каталога поиска, и от корня — принимаем оба.
+        return any(
+            regex.fullmatch(_nfc(file.relative_to(origin).as_posix())) is not None
+            for origin in (start, root)
+        )
+
+    return matches
+
+
+def _glob_to_regex(pattern: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if pattern.startswith("**/", index):
+            out.append("(?:.*/)?")
+            index += 3
+        elif pattern.startswith("**", index):
+            out.append(".*")
+            index += 2
+        elif char == "*":
+            out.append("[^/]*")
+            index += 1
+        elif char == "?":
+            out.append("[^/]")
+            index += 1
+        elif char == "[" and "]" in pattern[index + 2 :]:
+            close = pattern.index("]", index + 2)
+            inner = pattern[index + 1 : close]
+            negate = inner[0] in "!^"
+            inner = inner[1:] if negate else inner
+            out.append("[" + ("^" if negate else "") + inner.replace("\\", "\\\\") + "]")
+            index = close + 1
+        else:
+            out.append(re.escape(char))
+            index += 1
+    return "".join(out)
+
+
+def _write_atomic(target: Path, text: str) -> None:
+    """Запись через временный файл и переименование: файл либо прежний, либо новый целиком."""
+    mode = stat.S_IMODE(target.stat().st_mode)
+    handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(text.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
+
+
+# --- описания для модели -------------------------------------------------------------------
+
+_PATH_NOTE = "Path relative to the base root, for example 'notes/file.md'."
+
+_READ_DESCRIPTION = (
+    "Read a text file. Returns the text of the file exactly as it is stored. "
+    "A large file is returned in parts: when the result ends with a line like "
+    "'[... continue with offset=N]', call read again with that offset to get the next part. "
+    "To find the right file first, use glob (by file name) or grep (by text inside files)."
+)
+_READ_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "description": _PATH_NOTE},
+        "offset": {
+            "type": "integer",
+            "description": "Number of the first line to return; lines are counted from 1.",
+        },
+        "limit": {"type": "integer", "description": "How many lines to return at most."},
+    },
+    "required": ["path"],
+}
+
+_GREP_DESCRIPTION = (
+    "Search for text inside files. Returns one line per match in the form "
+    "'path:line number:text of the line'. Letter case is ignored by default. "
+    "pattern is a regular expression; a plain word, name or number works as it is. "
+    "Without path all files are searched. Use grep to find which files mention something, "
+    "then read the file you need."
+)
+_GREP_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "pattern": {"type": "string", "description": "Text or regular expression to find."},
+        "path": {
+            "type": "string",
+            "description": "Folder or single file to search in, relative to the base root.",
+        },
+        "glob": {
+            "type": "string",
+            "description": "Search only files whose name matches, for example '*.md'.",
+        },
+        "ignore_case": {
+            "type": "boolean",
+            "description": "Set to false to match letter case exactly. Default: true.",
+        },
+    },
+    "required": ["pattern"],
+}
+
+_GLOB_DESCRIPTION = (
+    "Find files by name. Returns the matching file paths, one per line, in alphabetical "
+    "order. In pattern, '*' stands for any characters, '?' for one character and '**' for "
+    "any folders: '*.md' finds every .md file at any depth, 'notes/*.md' only the files "
+    "directly in 'notes', '*smith*' the files whose name contains 'smith'. Letter case is "
+    "ignored. Use glob to see which files exist; use grep to search inside files."
+)
+_GLOB_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "pattern": {"type": "string", "description": "File name pattern, for example '*.md'."},
+        "path": {
+            "type": "string",
+            "description": "Folder to search in, relative to the base root.",
+        },
+    },
+    "required": ["pattern"],
+}
+
+_EDIT_DESCRIPTION = (
+    "Change a file by replacing one exact fragment of its text. The rest of the file stays "
+    "untouched. old_string must be copied from the file exactly, with the same spaces and "
+    "line breaks, and must occur in the file exactly once: if it occurs several times, "
+    "include the neighbouring lines. To add text, put an existing line into old_string and "
+    "the same line plus the new text into new_string. To delete the fragment, pass an empty "
+    "new_string. edit cannot create a file."
+)
+_EDIT_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "description": _PATH_NOTE},
+        "old_string": {
+            "type": "string",
+            "description": "Exact fragment of the file to replace. Must be unique in the file.",
+        },
+        "new_string": {
+            "type": "string",
+            "description": "Text to put in its place. Empty string deletes the fragment.",
+        },
+    },
+    "required": ["path", "old_string", "new_string"],
+}
