@@ -11,10 +11,8 @@ from datetime import date
 from typing import Any
 
 from local_agents.agent import Agent, Model, ModelError, system_instructions
-from local_agents.contacts import contact_tools
-from local_agents.history import History, tracked
+from local_agents.base import open_base
 from local_agents.settings import Settings
-from local_agents.toolkit import Toolbox
 
 TOOL_LINE_PREFIX = "· "
 
@@ -40,13 +38,9 @@ def run_chat(
 ) -> None:
     """Ведёт чат, пока `read_line` не вернёт `None`."""
     screen = _Screen(write)
-    history = History(settings.base, warn=screen.line)
-    # Ручные правки, сделанные между запусками, — отдельно от Изменений агента.
-    history.commit_manual_edits()
-    tools = contact_tools(settings.base, max_result_chars=settings.max_result_chars, today=today)
     agent = Agent(
         model,
-        Toolbox(tracked(tools, history)),
+        open_base(settings, warn=screen.line, today=today),
         # Функция, а не текст: чат, который идёт через полночь, получает новую дату.
         system=lambda: system_instructions(today()),
         context_window=settings.context_window,

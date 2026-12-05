@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from collections.abc import Iterable
@@ -102,20 +103,17 @@ def import_vcards(
 
     plan = _plan(cards, known)
     if plan.contacts:
-        if history is not None:
-            # Иначе Ручные правки попали бы в Изменение агента, и Отмена откатила бы их.
-            history.commit_manual_edits()
+        # С Историей всё созданное — одно Изменение агента; без неё — просто файлы.
+        recorded = history.change(_HISTORY_LABEL) if history else contextlib.nullcontext()
         try:
-            for file_name, contact in plan.contacts:
-                create_atomic(base_directory / file_name, contact.text())
+            with recorded:
+                for file_name, contact in plan.contacts:
+                    create_atomic(base_directory / file_name, contact.text())
         except OSError as error:
             raise ImportFailure(
                 f"Импорт прерван: файл Контакта не создан ({error.strerror or error}). "
                 "Уже созданные файлы остались в Базе."
             ) from None
-        finally:
-            if history is not None:
-                history.record(_HISTORY_LABEL)
     return plan.report
 
 

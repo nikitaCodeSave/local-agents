@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
-import threading
+import weakref
 from typing import Any
 
 import anyio
@@ -17,39 +18,40 @@ import mcp.types as types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from local_agents.contacts import BASE_INSTRUCTIONS, contact_tools
-from local_agents.history import History, tracked
+from local_agents.base import open_base
+from local_agents.contacts import BASE_INSTRUCTIONS
 from local_agents.settings import Settings
-from local_agents.toolkit import Toolbox, ToolResult
+from local_agents.toolkit import Toolbox
 
 SERVER_NAME = "contacts"
 
 
 def build_server(toolbox: Toolbox, *, instructions: str = BASE_INSTRUCTIONS) -> Server[Any]:
     """Сервер MCP, который отдаёт tools реестра и выполняет их вызовы."""
-    # Вызовы идут строго по одному, даже если клиент прислал их разом: tools и История
-    # не рассчитаны на одновременную работу.
-    one_at_a_time = threading.Lock()
+    queue = _Queue()
 
-    def call(name: str, arguments: dict[str, Any] | None) -> ToolResult:
-        with one_at_a_time:
-            return toolbox.call(name, arguments)
-
-    async def list_tools(_: Any, __: types.PaginatedRequestParams | None) -> types.ListToolsResult:
+    async def list_tools(
+        _context: Any, _page: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
         return types.ListToolsResult(
             tools=[
                 types.Tool(
-                    name=schema["function"]["name"],
-                    description=schema["function"]["description"],
-                    input_schema=schema["function"]["parameters"],
+                    name=tool.name,
+                    description=tool.description,
+                    # MCP требует у схемы тип; реестр исполняет tool и с пустой схемой.
+                    input_schema={"type": "object", **tool.parameters},
                 )
-                for schema in toolbox.schemas()
+                for tool in toolbox.tools()
             ]
         )
 
-    async def call_tool(_: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
-        # В отдельном потоке: пока tool работает, сервер отвечает на другие запросы клиента.
-        result = await anyio.to_thread.run_sync(call, params.name, params.arguments)
+    async def call_tool(_context: Any, call: types.CallToolRequestParams) -> types.CallToolResult:
+        # Вызовы идут строго по одному и в порядке прихода, даже если клиент прислал их разом:
+        # tools и История не рассчитаны на одновременную работу. Вызов, отменённый клиентом,
+        # пока он ждал очереди, не выполняется.
+        async with queue.turn():
+            # В отдельном потоке: пока tool работает, сервер отвечает на другие запросы.
+            result = await anyio.to_thread.run_sync(toolbox.call, call.name, call.arguments)
         # Ошибка tool — результат, а не ошибка протокола: агент читает её и исправляет вызов.
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=result.text)], is_error=result.is_error
@@ -62,16 +64,28 @@ def build_server(toolbox: Toolbox, *, instructions: str = BASE_INSTRUCTIONS) -> 
 
 def serve(settings: Settings) -> None:
     """Сервер для Базы из настроек на stdin/stdout; возвращается, когда клиент закрыл ввод."""
-    history = History(settings.base, warn=_warn)
-    # Ручные правки, сделанные до запуска, — отдельно от Изменений агента.
-    history.commit_manual_edits()
-    tools = contact_tools(settings.base, max_result_chars=settings.max_result_chars)
-    anyio.run(_serve_stdio, build_server(Toolbox(tracked(tools, history))))
+    anyio.run(_serve_stdio, build_server(open_base(settings, warn=_warn)))
 
 
 async def _serve_stdio(server: Server[Any]) -> None:
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
+
+
+class _Queue:
+    """Очередь вызовов: по одному и в порядке прихода.
+
+    Блокировка привязана к циклу событий, а сервер может обслуживать несколько циклов подряд,
+    поэтому у каждого цикла она своя.
+    """
+
+    def __init__(self) -> None:
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    def turn(self) -> anyio.Lock:
+        return self._locks.setdefault(asyncio.get_running_loop(), anyio.Lock())
 
 
 def _warn(text: str) -> None:
