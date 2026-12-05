@@ -36,53 +36,71 @@ class VCard:
 
 def parse_vcards(data: bytes) -> list[VCard]:
     """Карточки выгрузки по порядку. Всё, что карточкой не является, пропускается."""
-    cards: list[VCard] = []
-    current: _Card | None = None
+    # Карточки, которые ещё читаются. Их бывает несколько: в 2.1 карточка может лежать внутри
+    # другой, а оборванная карточка остаётся открытой, когда уже началась следующая.
+    unfinished: list[_Card] = []
+    started: list[_Card] = []
     for line in _logical_lines(_as_utf8(data)):
         entry = _Property.parse(line)
         if entry is None:
             continue
         if entry.name == "BEGIN":
-            current = _Card()
-        elif current is None:
+            unfinished.append(_Card())
+            started.append(unfinished[-1])
+        elif not unfinished:
             continue
         elif entry.name == "END":
-            cards.append(current.finish())
-            current = None
+            unfinished.pop()
         else:
-            current.add(entry)
-    if current is not None:
-        # Файл оборван без `END:VCARD`: отдаём то, что успело прочитаться.
-        cards.append(current.finish())
-    return cards
+            unfinished[-1].add(entry)
+    # Карточка, оборванная без `END:VCARD`, отдаётся с тем, что успело прочитаться.
+    return [card.finish() for card in started]
 
 
 # --- строки ---------------------------------------------------------------------------------
 
 _UTF16_MARKS = (b"\xff\xfe", b"\xfe\xff")
+# Начало карточки в UTF-16 без BOM: так файл сохраняют некоторые старые программы.
+_UTF16_BEGINNINGS = {
+    "BEGIN".encode("utf-16-le"): "utf-16-le",
+    "BEGIN".encode("utf-16-be"): "utf-16-be",
+}
 _UTF8_MARK = b"\xef\xbb\xbf"
 _QUOTED_PRINTABLE = re.compile(rb"QUOTED-PRINTABLE", re.IGNORECASE)
 
 
 def _as_utf8(data: bytes) -> bytes:
-    """Байты выгрузки в UTF-8 без BOM; UTF-16 с BOM перекодируется."""
+    """Байты выгрузки в UTF-8 без BOM и с окончаниями строк `\\n`; UTF-16 перекодируется."""
     if data.startswith(_UTF16_MARKS):
-        return data.decode("utf-16", errors="replace").encode("utf-8")
-    return data.removeprefix(_UTF8_MARK)
+        data = data.decode("utf-16", errors="replace").encode("utf-8")
+    else:
+        for beginning, encoding in _UTF16_BEGINNINGS.items():
+            # Чётное место: иначе это та же строка в другом порядке байтов.
+            if data.find(beginning) >= 0 and data.find(beginning) % 2 == 0:
+                data = data.decode(encoding, errors="replace").encode("utf-8")
+                break
+    return data.removeprefix(_UTF8_MARK).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
 
 
 def _logical_lines(data: bytes) -> list[bytes]:
     """Строки свойств: свёртка и мягкие переносы QUOTED-PRINTABLE склеены."""
     lines: list[bytes] = []
+    old_folding = False
     for physical in data.split(b"\n"):
-        physical = physical.removesuffix(b"\r")
         if lines and _has_soft_break(lines[-1]):
             # Мягкий перенос: продолжение идёт без пробела в начале.
             lines[-1] = lines[-1][:-1] + physical
         elif lines and physical[:1] in (b" ", b"\t"):
-            lines[-1] += physical[1:]
+            # В 2.1 строку сворачивают по пробелу, и он остаётся в значении; в 3.0 и 4.0
+            # пробел добавляют при свёртке, и он удаляется.
+            lines[-1] += physical if old_folding else physical[1:]
         elif physical:
             lines.append(physical)
+            name, _, value = physical.upper().partition(b":")
+            if name == b"BEGIN":
+                old_folding = False
+            elif name == b"VERSION":
+                old_folding = value.strip().startswith(b"2")
     return lines
 
 
@@ -120,9 +138,9 @@ class _Property:
             key, value = key.strip().upper(), value.strip().strip('"')
             if not equals:
                 # vCard 2.1 пишет типы и кодировку без имени параметра: `TEL;CELL`.
-                key, value = ("ENCODING", key) if key in _ENCODINGS else ("TYPE", key)
+                key, value = ("ENCODING", key) if key in _ENCODINGS else ("TYPE", chunk.strip())
             if key == "TYPE":
-                types += [part.strip().upper() for part in value.split(",") if part.strip()]
+                types += [part.strip() for part in value.split(",") if part.strip()]
             else:
                 parameters[key] = value
         return cls(group.lower(), name.upper(), tuple(types), parameters, line[colon + 1 :])
@@ -141,7 +159,7 @@ def _decode(raw: bytes, charset: str) -> str:
     for encoding in (charset, "utf-8", _FALLBACK_CHARSET):
         try:
             return raw.decode(encoding) if encoding else raw.decode()
-        except (UnicodeDecodeError, LookupError):
+        except (UnicodeError, LookupError):
             continue
     return raw.decode("utf-8", errors="replace")
 
@@ -243,6 +261,22 @@ def _birthday(text: str, year_omitted: bool) -> str:
 
 _APPLE_LABEL = re.compile(r"_\$!<(.*)>!\$_")
 _GENERIC_TYPES = {"VOICE", "PREF"}
+_FAX = "FAX"
+_OWN_TYPE_PREFIX = "X-"
+_SEVERAL_VALUES = "; "
+
+
+def _phone_label(types: tuple[str, ...]) -> str:
+    """Подпись телефона по его типам: стандартная — в верхнем регистре, своя — как есть."""
+    labels = [kind for kind in types if kind.upper() not in _GENERIC_TYPES]
+    if any(kind.upper() == _FAX for kind in labels):
+        # `TEL;WORK;FAX` — это факс на работе, а не рабочий телефон.
+        return _FAX
+    if not labels:
+        return ""
+    first = labels[0]
+    own = first.upper().startswith(_OWN_TYPE_PREFIX)
+    return first[len(_OWN_TYPE_PREFIX) :] if own else first.upper()
 
 
 @dataclass
@@ -273,8 +307,7 @@ class _Card:
             self.formatted_name = self._value(entry)
         elif name == "TEL":
             value = re.sub(r"(?i)^tel:", "", self._value(entry))
-            label = next((kind for kind in entry.types if kind not in _GENERIC_TYPES), "")
-            self.phones.append((entry.group, value, label))
+            self.phones.append((entry.group, value, _phone_label(entry.types)))
         elif name == "X-ABLABEL":
             apple = _APPLE_LABEL.fullmatch(self._value(entry))
             self.group_labels[entry.group] = apple.group(1).upper() if apple else self._value(entry)
@@ -283,9 +316,9 @@ class _Card:
         elif name == "BDAY":
             self.birthday = _birthday(entry.text(), "X-APPLE-OMIT-YEAR" in entry.parameters)
         elif name == "ORG":
-            self.organization = self._joined(entry)
+            self.organization = _several(self.organization, self._joined(entry))
         elif name == "TITLE":
-            self.title = self._value(entry)
+            self.title = _several(self.title, self._value(entry))
         elif name == "NOTE":
             self.notes.append(self._value(entry))
         elif name == "ADR":
@@ -327,3 +360,8 @@ class _Card:
 
     def _joined(self, entry: _Property) -> str:
         return ", ".join(part for part in self._parts(entry) if part)
+
+
+def _several(known: str, value: str) -> str:
+    """Свойство, которое встретилось ещё раз: значения остаются оба."""
+    return _SEVERAL_VALUES.join(part for part in (known, value) if part)

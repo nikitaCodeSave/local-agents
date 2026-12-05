@@ -231,3 +231,250 @@ def test_import_that_creates_nothing_leaves_manual_edits_uncommitted(
         ["git", "-C", str(root), "rev-list", "--count", "HEAD"], capture_output=True, check=True
     )
     assert commits.stdout.strip() == b"1"
+
+
+# --- найдено ревью: разбор ---------------------------------------------------------------------
+
+
+def test_second_organization_does_not_replace_the_first() -> None:
+    data = card(
+        "N:;X;;;", "ORG:Первая работа", "TITLE:Юрист", "ORG:Вторая работа", "TITLE:Консультант"
+    )
+
+    parsed = parse_vcards(data)[0]
+
+    assert parsed.organization == "Первая работа; Вторая работа"
+    assert parsed.title == "Юрист; Консультант"
+
+
+def test_card_without_end_before_the_next_card_is_kept() -> None:
+    cut = (
+        b"BEGIN:VCARD\r\nVERSION:3.0\r\nN:;\xd0\x9f\xd0\xb5\xd1\x80\xd0\xb2\xd1\x8b\xd0\xb9;;;\r\n"
+    )
+
+    names = [parsed.name for parsed in parse_vcards(cut + card("N:;Второй;;;"))]
+
+    assert names == ["Первый", "Второй"]
+
+
+def test_card_nested_in_agent_property_does_not_erase_the_outer_card() -> None:
+    """vCard 2.1: карточка секретаря внутри карточки начальника — два человека."""
+    data = (
+        "BEGIN:VCARD\r\nVERSION:2.1\r\nN:;Начальник;;;\r\nAGENT:\r\n"
+        "BEGIN:VCARD\r\nVERSION:2.1\r\nN:;Секретарь;;;\r\nEND:VCARD\r\n"
+        "EMAIL:boss@example.com\r\nEND:VCARD\r\n"
+    ).encode()
+
+    cards = parse_vcards(data)
+
+    assert [parsed.name for parsed in cards] == ["Начальник", "Секретарь"]
+    assert cards[0].emails == ("boss@example.com",)
+
+
+def test_folding_of_version_2_1_keeps_the_space() -> None:
+    """В 2.1 строку сворачивают по пробелу, и этот пробел — часть значения."""
+    data = card("N:;X;;;", "NOTE:Hello dear\r\n world of notes", version="2.1")
+
+    assert parse_vcards(data)[0].notes == ("Hello dear world of notes",)
+
+
+def test_file_with_cr_line_endings_is_read() -> None:
+    data = card("N:;Мама;;;", "TEL:+7 000 111-22-33").replace(b"\r\n", b"\r")
+
+    assert [parsed.name for parsed in parse_vcards(data)] == ["Мама"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_utf16_file_without_bom_is_read(encoding: str) -> None:
+    data = card("N:;Мама;;;").decode().encode(encoding)
+
+    assert [parsed.name for parsed in parse_vcards(data)] == ["Мама"]
+
+
+@pytest.mark.parametrize(
+    ("line", "label"),
+    [("TEL;WORK;FAX:+7 000 111-22-33", "FAX"), ("TEL;X-Dacha:+7 000 111-22-33", "Dacha")],
+    ids=["fax_at_work", "own_label_of_android"],
+)
+def test_phone_label_prefers_fax_and_keeps_own_label(line: str, label: str) -> None:
+    assert parse_vcards(card("N:;X;;;", line, version="2.1"))[0].phones[0].label == label
+
+
+def test_unknown_charset_does_not_raise() -> None:
+    assert parse_vcards(card("FN;CHARSET=undefined:X", version="2.1"))[0].name == "X"
+
+
+# --- найдено ревью: импорт ---------------------------------------------------------------------
+
+
+def data_lines_of(file: Path) -> list[str]:
+    """Непустые строки раздела «Контактные данные»."""
+    text = file.read_text(encoding="utf-8")
+    section = text.split("## Контактные данные\n", 1)[1].split("## Факты", 1)[0]
+    return [line for line in section.splitlines() if line]
+
+
+@pytest.mark.parametrize(
+    ("line", "version", "raw"),
+    [
+        ("TEL;type=WORK:8 (000) 123-45-67,,123", "3.0", "8 (000) 123-45-67,,123"),
+        ("TEL;TYPE=work:tel:+7-000-123-45-67;ext=55", "4.0", "+7-000-123-45-67;ext=55"),
+        ("TEL;type=WORK:8 (000) 123-45-67 доб. 12", "3.0", "8 (000) 123-45-67 доб. 12"),
+    ],
+    ids=["pause_and_digits", "ext_parameter", "words"],
+)
+def test_extension_is_not_glued_to_the_phone_number(
+    tmp_path: Path, root: Path, line: str, version: str, raw: str
+) -> None:
+    """Добавочный номер не входит в номер; запись из выгрузки остаётся Фактом."""
+    created = bring(tmp_path, root, card("N:;Офис;;;", line, version=version))
+
+    assert data_lines_of(root / created[0]) == ["- телефон (рабочий): +70001234567"]
+    assert facts_of(root / created[0]) == (f"Телефон: {raw}",)
+
+
+def test_repeated_lines_of_one_note_are_all_kept(tmp_path: Path, root: Path) -> None:
+    created = bring(tmp_path, root, card("N:;Сосед;;;", "NOTE:Долги:\\n500\\nВернул:\\n500"))
+
+    assert facts_of(root / created[0]) == ("Долги:", "500", "Вернул:", "500")
+
+
+def test_email_with_line_break_does_not_break_the_file(tmp_path: Path, root: Path) -> None:
+    """Значение с переводом строки — не email: оно уходит в Факты одной строкой."""
+    from local_agents.contacts import check_contact_format
+
+    line = "EMAIL;ENCODING=QUOTED-PRINTABLE:a@example.com=0A## =D0=96=D1=83=D1=80=D0=BD=D0=B0=D0=BB"
+    created = bring(tmp_path, root, card("N:;Мама;;;", line, version="2.1"))
+
+    text = (root / created[0]).read_text(encoding="utf-8")
+    assert check_contact_format(created[0], text) == []
+    assert data_lines_of(root / created[0]) == []
+    assert facts_of(root / created[0]) == ("Email: a@example.com ## Журнал",)
+
+
+def test_very_long_name_does_not_stop_the_import(tmp_path: Path, root: Path) -> None:
+    """Имя длиннее, чем позволяет имя файла: файл назван короче, заголовок — полностью."""
+    long_name = "Я" * 130
+    created = bring(
+        tmp_path,
+        root,
+        card("N:;Первый;;;"),
+        card(f"N:;{long_name};;;"),
+        card("N:;Третий;;;"),
+    )
+
+    assert len(created) == 3
+    assert all(len(name.encode("utf-8")) <= 255 for name in created)
+    assert (root / created[1]).read_text(encoding="utf-8").startswith(f"# {long_name}\n")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["- Телефон: +7 000 111-22-33", "* телефон: 8 000 111 22 33", "- телефон:+70001112233"],
+    ids=["capital", "asterisk", "no_space"],
+)
+def test_phone_written_by_hand_in_base_is_recognised(tmp_path: Path, root: Path, line: str) -> None:
+    text = f"# Иванов Пётр\n\n## Контактные данные\n{line}\n\n## Факты\n\n## Журнал\n"
+    (root / "Иванов Пётр.md").write_text(text, encoding="utf-8")
+
+    created = bring(tmp_path, root, card("N:Иванов;Пётр;;;", "TEL:80001112233"))
+
+    assert created == ()
+    assert sorted(path.name for path in root.iterdir()) == ["Иванов Пётр.md"]
+
+
+def test_birthday_that_is_not_in_calendar_becomes_a_fact(tmp_path: Path, root: Path) -> None:
+    created = bring(tmp_path, root, card("N:;Мама;;;", "BDAY:1985-02-30"))
+
+    assert data_lines_of(root / created[0]) == []
+    assert facts_of(root / created[0]) == ("День рождения: 1985-02-30",)
+
+
+def test_summary_names_organization_of_card_without_name(tmp_path: Path, root: Path) -> None:
+    """Android пишет контакт-организацию без `N` и `FN`: отчёт показывает, что это за карточка."""
+    export = tmp_path / "export.vcf"
+    export.write_bytes(card("ORG:Такси Везёт", "TEL:+7 000 111-22-33", version="2.1"))
+
+    report = import_vcards([export], root)
+
+    assert report.skipped_nameless == 1
+    assert "Такси Везёт" in report.summary()
+    assert "+7 000 111-22-33" in report.summary()
+
+
+def test_summary_shows_what_nameless_cards_held(tmp_path: Path, root: Path) -> None:
+    """Карточку без имени владелец заводит руками — отчёт показывает, что в ней было."""
+    export = tmp_path / "export.vcf"
+    export.write_bytes(card("TEL:+7 000 999-00-11", "NOTE:Сантехник"))
+
+    summary = import_vcards([export], root).summary()
+
+    assert "+7 000 999-00-11" in summary
+    assert "Сантехник" in summary
+
+
+def test_contact_text_keeps_every_value_on_one_line() -> None:
+    from local_agents.contacts import check_contact_format
+
+    contact = Contact(
+        name="Мама\n## Журнал",
+        phones=(("+70001112233", "дом\n## Факты"),),
+        emails=("a@example.com\n### вчера",),
+        facts=("строка\n## Журнал",),
+    )
+
+    assert check_contact_format("Мама.md", contact.text()) == []
+
+
+# --- найдено ревью: команда и create_contact ---------------------------------------------------
+
+
+def test_command_reports_wrong_call_in_russian_and_returns_code(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from local_agents.cli import main
+
+    code = main(["import"])
+
+    assert code == 2
+    assert re.search("[а-яё]", capsys.readouterr().err) is not None
+
+
+def test_command_reports_unknown_home_directory_without_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from local_agents.cli import main
+
+    export = tmp_path / "export.vcf"
+    export.write_bytes(card("N:;Мама;;;"))
+
+    code = main(["import", str(export), "--base", "~no-such-user-for-local-agents/base"])
+
+    assert code != 0
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("birthday", ["--07-01", "--0701"])
+def test_create_contact_accepts_birthday_without_year(root: Path, birthday: str) -> None:
+    """Формат Базы знает день рождения без года — tool тоже должен его принимать."""
+    from local_agents.contacts import contact_tools
+    from local_agents.toolkit import Toolbox
+
+    result = Toolbox(contact_tools(root)).call(
+        "create_contact", {"name": "Мама", "birthday": birthday}
+    )
+
+    assert not result.is_error, result.text
+    assert data_lines_of(root / "Мама.md") == ["- день рождения: --07-01"]
+
+
+def test_create_contact_rejects_birthday_without_year_that_is_not_in_calendar(root: Path) -> None:
+    from local_agents.contacts import contact_tools
+    from local_agents.toolkit import Toolbox
+
+    result = Toolbox(contact_tools(root)).call(
+        "create_contact", {"name": "Мама", "birthday": "--13-01"}
+    )
+
+    assert result.is_error
+    assert "--13-01" in result.text

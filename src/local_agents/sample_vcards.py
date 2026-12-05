@@ -72,12 +72,16 @@ def _iphone_export() -> bytes:
             "X-ABShowAs:COMPANY",
         ],
     ]
+    return _text_export("3.0", ["PRODID:-//Apple Inc.//iPhone OS 18.1.1//EN"], cards)
+
+
+def _text_export(version: str, first_lines: list[str], cards: list[list[str]]) -> bytes:
+    """Выгрузка 3.0 или 4.0: карточки строками в UTF-8, длинные строки свёрнуты."""
     lines: list[bytes] = []
     for card in cards:
-        head = ["BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Apple Inc.//iPhone OS 18.1.1//EN"]
-        for line in (*head, *card, "END:VCARD"):
+        for line in ("BEGIN:VCARD", f"VERSION:{version}", *first_lines, *card, "END:VCARD"):
             lines += _folded(line)
-    return _joined(lines)
+    return _file_bytes(lines)
 
 
 def _folded(line: str) -> list[bytes]:
@@ -135,7 +139,7 @@ def _android_export() -> bytes:
         for entry in card:
             lines += entry
         lines.append(b"END:VCARD")
-    return _joined(lines)
+    return _file_bytes(lines)
 
 
 def _quoted(name: str, *components: str) -> list[bytes]:
@@ -188,12 +192,8 @@ def _vcard4_export() -> bytes:
             "EMAIL:anna@example.net",
         ],
     ]
-    lines: list[bytes] = []
-    for card in cards:
-        for line in ("BEGIN:VCARD", "VERSION:4.0", *card, "END:VCARD"):
-            lines += _folded(line)
-    return _joined(lines)
+    return _text_export("4.0", [], cards)
 
 
-def _joined(lines: list[bytes]) -> bytes:
+def _file_bytes(lines: list[bytes]) -> bytes:
     return b"".join(line + _EOL for line in lines)
