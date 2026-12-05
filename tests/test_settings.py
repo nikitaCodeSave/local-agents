@@ -76,6 +76,16 @@ WRONG_TYPES: dict[str, str] = {
 
 TOO_SMALL_WINDOWS = [1023, 512, 1, 0, -32768]
 
+# Пустые значения, с которыми команды работали бы в текущем каталоге или без адреса модели.
+EMPTY_VALUES: dict[str, str] = {
+    "base_is_empty": 'base = ""\n',
+    "base_is_one_space": 'base = " "\n',
+    "base_is_spaces": 'base = "    "\n',
+    "base_is_empty_among_right_keys": FULL.replace('"/srv/data/people"', '""'),
+    "endpoint_is_empty": 'endpoint = ""\n',
+    "endpoint_is_empty_among_right_keys": FULL.replace('"http://192.0.2.7:1234/v1"', '""'),
+}
+
 
 # --- помощники ---------------------------------------------------------------------------------
 
@@ -295,6 +305,13 @@ def test_value_of_a_wrong_type_is_an_error(path: Path, case: str) -> None:
 @pytest.mark.parametrize("window", TOO_SMALL_WINDOWS)
 def test_window_below_1024_is_an_error(path: Path, window: int) -> None:
     text = error_text(config(path, f"context_window = {window}\n"))
+
+    assert_names_the_file(text, path)
+
+
+@pytest.mark.parametrize("case", list(EMPTY_VALUES))
+def test_empty_base_or_endpoint_is_an_error(path: Path, case: str) -> None:
+    text = error_text(config(path, EMPTY_VALUES[case]))
 
     assert_names_the_file(text, path)
 

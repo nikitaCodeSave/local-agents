@@ -550,3 +550,82 @@ def test_undo_without_base_takes_the_base_from_the_settings(
     assert base_files(base) == before
     assert subject in capsys.readouterr().out
     assert not (home / "contacts").exists()
+
+
+# --- пустой `--base` ---------------------------------------------------------------------------
+
+
+def make_foreign_repository(root: Path) -> Path:
+    """Чужой git-репозиторий: один файл закоммичен его хозяином, другой ещё нет."""
+    write(root / "report.md", "Quarterly report.\n")
+    git(root, "init", "--quiet")
+    git(root, "add", "--all")
+    owner = ["-c", "user.name=Stranger", "-c", "user.email=stranger@example.invalid"]
+    git(root, *owner, "commit", "--quiet", "--message", "Foreign commit")
+    write(root / "draft.txt", "Not committed yet.\n")
+    assert git(root, "status", "--porcelain").strip() == "?? draft.txt"
+    return root
+
+
+def make_base_with_a_change(root: Path) -> Path:
+    """База с изменением агента, которое `undo` мог бы отменить."""
+    make_base(root)
+    agent_change(root, "edit")
+    return root
+
+
+def make_plain_directory(root: Path) -> Path:
+    """Каталог без репозитория и без файлов."""
+    root.mkdir(parents=True)
+    return root
+
+
+# Что лежит в текущем каталоге, когда команде задан пустой `--base`.
+CURRENT_DIRECTORIES = {
+    "foreign_repository": make_foreign_repository,
+    "base_with_a_change_of_the_agent": make_base_with_a_change,
+    "plain_directory": make_plain_directory,
+}
+
+
+def snapshot(root: Path) -> dict[str, Any]:
+    """Всё, что команда могла бы создать или закоммитить в каталоге."""
+    repository = (root / ".git").exists()
+    return {
+        "files": base_files(root),
+        "repository": repository,
+        # `rev-list` вместо `log`: в только что созданном репозитории без коммитов он не падает.
+        "commits": git(root, "rev-list", "--all").splitlines() if repository else [],
+        "status": git(root, "status", "--porcelain") if repository else "",
+    }
+
+
+@needs_git
+@pytest.mark.parametrize("place", list(CURRENT_DIRECTORIES))
+@pytest.mark.parametrize("name", ["chat", "undo", "import"])
+def test_empty_base_is_refused_and_nothing_happens_in_the_current_directory(
+    tmp_path: Path,
+    home: Path,
+    source: Path,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    place: str,
+) -> None:
+    configure(home, endpoint=ENDPOINT, model=MODEL_NAME)
+    current = CURRENT_DIRECTORIES[place](tmp_path / "elsewhere")
+    monkeypatch.chdir(current)
+    assert Path.cwd() == current
+    before = snapshot(current)
+    assert_command_exists(name, capsys)
+
+    code = exit_code([*command(name, source), "--base", ""])
+
+    assert code != 0
+    printed = capsys.readouterr()
+    # В путях временного каталога кириллицы нет: она — из сообщения.
+    assert CYRILLIC.search(printed.err) is not None, printed.err
+    assert_no_traceback(printed)
+    assert snapshot(current) == before
+    assert connections == []

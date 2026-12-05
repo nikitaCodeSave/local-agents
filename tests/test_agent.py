@@ -39,13 +39,15 @@ SECOND_QUESTION = "А кто из них живёт в Казани?"
 FAIL_TEXT = "The record was not found. Call lookup with another key."
 CRASH_TEXT = "disk is on fire"
 
-# Маленькое окно для тестов вытеснения и то, сколько символов переписки в него помещается.
-SMALL_WINDOW = 1024
+# Маленькое окно для тестов вытеснения: в запрос помещается 5376 символов, из них около 900
+# занимают схемы реестра теста.
+SMALL_WINDOW = 2048
 DEFAULT_MAX_STEPS = 20
 
 # Ответ модели в сценарии: события по порядку; исключение на месте события бросается, когда до
-# него дошла очередь, а исключение вместо списка — сразу при вызове `stream`.
-Reply = list[Any] | Exception
+# него дошла очередь, а исключение вместо списка — сразу при вызове `stream`. Прерывание
+# владельцем (`KeyboardInterrupt`) задаётся так же.
+Reply = list[Any] | BaseException
 Script = Callable[[int], Reply]
 
 
@@ -74,14 +76,14 @@ class FakeModel:
         else:
             assert number < len(self._replies), "модель получила запрос, которого сценарий не ждал"
             reply = self._replies[number]
-        if isinstance(reply, Exception):
+        if isinstance(reply, BaseException):
             raise reply
         return _play(reply)
 
 
 def _play(reply: list[Any]) -> Iterator[Any]:
     for event in reply:
-        if isinstance(event, Exception):
+        if isinstance(event, BaseException):
             raise event
         yield event
 
@@ -151,8 +153,11 @@ def big_text(tag: str, lines: int) -> str:
     return "\n".join(f"{tag}-{number:03d} ".ljust(39, "ж") for number in range(lines))
 
 
-def make_toolbox(probe: Probe) -> Toolbox:
-    """Реестр теста: два tool с результатом, tool с большой выдачей и два неисправных."""
+def make_toolbox(probe: Probe, *extra: Tool) -> Toolbox:
+    """Реестр теста: два tool с результатом, tool с большой выдачей и два неисправных.
+
+    `extra` — tools одного сценария; они идут после общих.
+    """
 
     def echo(text: str) -> str:
         probe.ran("echo", text=text)
@@ -196,6 +201,7 @@ def make_toolbox(probe: Probe) -> Toolbox:
                 lookup,
             ),
             Tool("crash", "Always breaks.", {"type": "object", "properties": {}}, crash),
+            *extra,
         ]
     )
 
@@ -206,9 +212,10 @@ def result_of(name: str, arguments: str) -> str:
 
 
 def make_agent(model: FakeModel, probe: Probe, **options: Any) -> Agent:
+    """Агент теста; `toolbox` можно задать свой, остальное уходит в `Agent` как есть."""
     return Agent(
         model,
-        make_toolbox(probe),
+        options.pop("toolbox", None) or make_toolbox(probe),
         system=SYSTEM,
         on_text=probe.on_text,
         on_tool=probe.on_tool,
@@ -274,30 +281,64 @@ def assert_paired(messages: list[dict[str, Any]]) -> None:
     assert open_ids == [], f"вызовы без результата: {open_ids}"
 
 
+# Сценарии вытеснения рассчитаны на пометку не длиннее этого: её текст тикетом не задан, задано
+# только, что она короткая. С тем же запасом сценарий «помещается», когда трогать ничего нельзя.
+MARK_ROOM = 300
+SLACK = 300
+
+
 def budget(window: int) -> int:
-    """Сколько символов содержимого сообщений помещается в окно — формула из тикета."""
+    """Сколько символов запроса помещается в окно — формула из тикета."""
     return (window - window // 8) * 3
 
 
-def size(messages: list[dict[str, Any]]) -> int:
-    return sum(len(content(message)) for message in messages)
+def size(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+    """Размер запроса по тикету: содержимое сообщений, имена и аргументы вызовов, JSON схем."""
+    total = len(json.dumps(tools, ensure_ascii=False))
+    for message in messages:
+        total += len(content(message))
+        for requested in message.get("tool_calls") or []:
+            total += len(requested["function"]["name"]) + len(requested["function"]["arguments"])
+    return total
+
+
+def planned(*parts: Any, toolbox: Toolbox | None = None) -> int:
+    """Размер запроса из системного сообщения и названных частей — по тому же определению.
+
+    Часть — текст сообщения (вопрос, ответ, результат) или вызов (`ToolCall`: имя и аргументы).
+    Схемы — реестра теста или заданного `toolbox`.
+    """
+    schemas = (toolbox or make_toolbox(Probe())).schemas()
+    total = len(json.dumps(schemas, ensure_ascii=False)) + len(SYSTEM)
+    for part in parts:
+        total += len(part) if isinstance(part, str) else len(part.name) + len(part.arguments)
+    return total
 
 
 def assert_mark(text: str, original: str) -> None:
-    """Пометка на месте вытесненного результата: не пуста, короче его и без его текста."""
+    """Пометка на месте вытесненного результата: не пуста, не длиннее его и без его текста."""
     assert text.strip() != ""
-    assert len(text) < len(original)
+    # Результат короче пометки пометкой не заменяется.
+    assert len(text) <= len(original), "пометка длиннее результата, который она заменила"
+    assert len(text) <= MARK_ROOM, "сценарии рассчитаны на пометку не длиннее MARK_ROOM"
     for line in original.split("\n"):
         assert line not in text
 
 
 def assert_fits(
-    messages: list[dict[str, Any]], *, question: str, originals: dict[str, str], window: int
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    question: str,
+    originals: dict[str, str],
+    window: int,
+    within_budget: bool = True,
 ) -> dict[str, str]:
     """Проверяет запрос при маленьком окне по пунктам тикета.
 
-    `originals` — исходные результаты всех вызовов: id -> текст. Возвращает, что стало с каждым
-    результатом в запросе: `"intact"` или `"mark"`.
+    `originals` — исходные результаты всех вызовов: id -> текст. `within_budget=False` — для
+    запроса, который уместить нельзя. Возвращает, что стало с каждым результатом в запросе:
+    `"intact"` или `"mark"`.
     """
     assert messages[0]["role"] == "system"
     assert messages[0]["content"] == SYSTEM
@@ -305,19 +346,30 @@ def assert_fits(
     assert messages[1]["role"] == "user"
     assert contents(messages, "user")[-1] == question
     assert_paired(messages)
-    assert size(messages) <= budget(window)
+    if within_budget:
+        assert size(messages, tools) <= budget(window)
 
-    with_calls = [message for message in messages if message.get("tool_calls")]
-    last_ids = [requested["id"] for requested in with_calls[-1]["tool_calls"]] if with_calls else []
     state: dict[str, str] = {}
     for call_id, text in results_by_id(messages).items():
         if text == originals[call_id]:
             state[call_id] = "intact"
         else:
-            assert call_id not in last_ids, "результат последнего ответа с вызовами тронут"
             assert_mark(text, originals[call_id])
             state[call_id] = "mark"
+    if state:
+        assert state[tool_messages(messages)[-1]["tool_call_id"]] == "intact", (
+            "самый последний результат тронут"
+        )
+        # В последнем ответе с вызовами пометки начинаются со старших: после целого их нет.
+        last_answer = [message for message in messages if message.get("tool_calls")][-1]
+        last = [state[requested["id"]] for requested in last_answer["tool_calls"]]
+        assert last == sorted(last, key=["mark", "intact"].index)
     return state
+
+
+def assert_request_fits(model: FakeModel, number: int, **expected: Any) -> dict[str, str]:
+    """`assert_fits` для запроса с этим номером и схем, которые пришли вместе с ним."""
+    return assert_fits(model.requests[number], model.tools[number], window=SMALL_WINDOW, **expected)
 
 
 # --- запрос к модели ---------------------------------------------------------------------------
@@ -354,6 +406,31 @@ def test_every_request_starts_with_the_system_message() -> None:
         assert request[1]["role"] == "user"
         assert request[1]["content"] == QUESTION
         assert roles(request).count("system") == 1
+
+
+def test_system_as_a_function_is_called_before_every_request() -> None:
+    model = FakeModel(
+        calling(call("call-1", "echo", text="привет")),
+        answer("Готово."),
+        answer("И ещё раз."),
+    )
+
+    def system() -> str:
+        # Текст меняется с каждым запросом: в нём номер запроса, который сейчас уйдёт модели.
+        return f"Инструкции перед запросом номер {len(model.requests)}."
+
+    # `Agent` собран напрямую: так тип `system` из тикета проверяет и pyright.
+    agent = Agent(model, make_toolbox(Probe()), system=system)
+
+    agent.ask(QUESTION)
+    agent.ask(SECOND_QUESTION)
+
+    assert len(model.requests) == 3
+    for number, request in enumerate(model.requests):
+        assert request[0]["role"] == "system"
+        assert request[0]["content"] == f"Инструкции перед запросом номер {number}."
+        assert roles(request).count("system") == 1
+        assert (request[1]["role"], request[1]["content"]) == ("user", QUESTION)
 
 
 def test_model_gets_the_schemas_of_the_toolbox() -> None:
@@ -679,6 +756,70 @@ def test_calls_that_differ_are_not_a_loop(case: str) -> None:
     assert all(text.lower().startswith("эхо: ") for text in results)
 
 
+# Один и тот же вызов в разной записи JSON: имя tool и записи аргументов по очереди.
+SAME_CALL_WRITTEN_DIFFERENTLY: dict[str, tuple[str, list[str]]] = {
+    "whitespace": (
+        "echo",
+        [
+            '{"text": "одно и то же"}',
+            '{"text":"одно и то же"}',
+            '{ "text" : "одно и то же" }',
+            '{\n  "text": "одно и то же"\n}',
+            '{"text":\t"одно и то же"}',
+        ],
+    ),
+    "key_order": (
+        "fetch",
+        ['{"tag": "альфа", "lines": 2}', '{"lines": 2, "tag": "альфа"}'],
+    ),
+    "whitespace_and_key_order": (
+        "fetch",
+        [
+            '{"tag": "альфа", "lines": 2}',
+            '{"lines":2,"tag":"альфа"}',
+            '{ "tag": "альфа",\n  "lines": 2 }',
+            '{"lines": 2,  "tag": "альфа"}',
+            '{"tag":"альфа","lines":2}',
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(SAME_CALL_WRITTEN_DIFFERENTLY))
+def test_same_arguments_written_as_another_json_text_are_the_same_call(case: str) -> None:
+    probe = Probe()
+    name, variants = SAME_CALL_WRITTEN_DIFFERENTLY[case]
+    arguments = json.loads(variants[0])
+    assert all(json.loads(variant) == arguments for variant in variants)
+    # Подряд идут разные записи: сравнение аргументов как текста повтора бы не заметило.
+    written = [variants[number % len(variants)] for number in range(DEFAULT_MAX_STEPS)]
+    assert all(one != other for one, other in zip(written, written[1:], strict=False))
+    executed = result_of(name, variants[0])
+    model = FakeModel(
+        script=lambda number: calling(ToolCall(f"call-{number}", name, written[number]))
+    )
+    agent = make_agent(model, probe)
+
+    result = agent.ask(QUESTION)
+
+    assert isinstance(result, str)
+    assert len(model.requests) == 5
+    assert probe.runs == [(name, arguments)] * 2
+    results = [
+        (message["tool_call_id"], message["content"])
+        for message in tool_messages(model.requests[4])
+    ]
+    assert [call_id for call_id, _ in results] == ["call-0", "call-1", "call-2", "call-3"]
+    assert results[0][1] == results[1][1] == executed
+    for _, refusal in results[2:]:
+        assert refusal != executed
+        assert refusal.strip() != ""
+    assert_paired(model.requests[4])
+    assert probe.notices != []
+    for notice in probe.notices:
+        assert_text_for_owner(notice)
+
+
 # --- обрыв по пределу длины --------------------------------------------------------------------
 
 
@@ -739,9 +880,16 @@ def test_cut_off_text_answer_is_returned_as_is_with_a_notice() -> None:
 # --- сбой модели -------------------------------------------------------------------------------
 
 
-def failing_reply(moment: str) -> Reply:
+# Отчего ответ не получен: сбой модели или прерывание ответа владельцем.
+FAILURES: dict[str, type[BaseException]] = {
+    "model_error": ModelError,
+    "keyboard_interrupt": KeyboardInterrupt,
+}
+
+
+def failing_reply(moment: str, kind: str = "model_error") -> Reply:
     """Ответ, на котором модель отказывает: при вызове `stream` или посреди потока."""
-    failure = ModelError("Модель не ответила: соединение разорвано.")
+    failure = FAILURES[kind]("Модель не ответила: соединение разорвано.")
     replies: dict[str, Reply] = {
         "at_the_call_of_stream": failure,
         "before_the_first_event": [failure],
@@ -757,6 +905,15 @@ MOMENTS = [
     "in_the_middle_of_the_text",
     "after_a_call_in_the_same_answer",
 ]
+# Моменты, в которые от несостоявшегося ответа не пришло ничего.
+NOTHING_CAME = ["at_the_call_of_stream", "before_the_first_event"]
+
+
+def assert_no_answer_note(message: dict[str, Any]) -> None:
+    """Сообщение на месте неполученного ответа: `assistant` с непустым текстом и без вызовов."""
+    assert message["role"] == "assistant"
+    assert content(message).strip() != ""
+    assert not message.get("tool_calls")
 
 
 @pytest.mark.parametrize("moment", MOMENTS)
@@ -775,24 +932,102 @@ def test_model_error_leaves_ask_and_the_question_leaves_the_conversation(moment:
     assert all(QUESTION not in content(message) for message in request)
 
 
-def test_model_error_after_a_tool_step_removes_the_whole_failed_question() -> None:
+@pytest.mark.parametrize("moment", MOMENTS)
+def test_keyboard_interrupt_from_stream_removes_a_question_without_executed_calls(
+    moment: str,
+) -> None:
     probe = Probe()
-    model = FakeModel(
-        calling(call("call-1", "echo", text="привет")),
-        failing_reply("at_the_call_of_stream"),
-        answer("Никто."),
-    )
+    model = FakeModel(failing_reply(moment, "keyboard_interrupt"), answer("Никто."))
     agent = make_agent(model, probe)
 
-    with pytest.raises(ModelError):
+    with pytest.raises(KeyboardInterrupt):
         agent.ask(QUESTION)
     result = agent.ask(SECOND_QUESTION)
 
     assert result == "Никто."
-    assert probe.runs == [("echo", {"text": "привет"})]
-    request = model.requests[2]
+    assert probe.runs == []
+    request = model.requests[1]
     assert roles(request) == ["system", "user"]
     assert request[1]["content"] == SECOND_QUESTION
+    assert all(QUESTION not in content(message) for message in request)
+
+
+@pytest.mark.parametrize("moment", MOMENTS)
+@pytest.mark.parametrize("kind", list(FAILURES))
+def test_failure_after_executed_calls_keeps_the_question_with_what_was_done(
+    kind: str, moment: str
+) -> None:
+    probe = Probe()
+    model = FakeModel(
+        calling(call("call-1", "echo", text="привет")),
+        failing_reply(moment, kind),
+        answer("Никто."),
+    )
+    agent = make_agent(model, probe)
+
+    with pytest.raises(FAILURES[kind]):
+        agent.ask(QUESTION)
+    result = agent.ask(SECOND_QUESTION)
+
+    assert result == "Никто."
+    # Вызов из несостоявшегося ответа не выполнен, выполненный — не повторён.
+    assert probe.runs == [("echo", {"text": "привет"})]
+    request = model.requests[2]
+    # Вопрос, ответ модели с вызовом и результат вызова — на месте.
+    assert roles(request)[:4] == ["system", "user", "assistant", "tool"]
+    assert request[1]["content"] == QUESTION
+    assert [requested["id"] for requested in request[2]["tool_calls"]] == ["call-1"]
+    assert (request[3]["tool_call_id"], request[3]["content"]) == ("call-1", "эхо: привет")
+    # После результатов — сообщение `assistant` с непустым текстом, затем новый вопрос.
+    assert_no_answer_note(request[-2])
+    assert (request[-1]["role"], request[-1]["content"]) == ("user", SECOND_QUESTION)
+    assert contents(request, "user") == [QUESTION, SECOND_QUESTION]
+    assert_paired(request)
+    if moment in NOTHING_CAME:
+        assert roles(request) == ["system", "user", "assistant", "tool", "assistant", "user"]
+
+
+@pytest.mark.parametrize("kind", list(FAILURES))
+def test_failure_after_several_steps_keeps_every_executed_call(kind: str) -> None:
+    probe = Probe()
+    model = FakeModel(
+        calling(call("call-1", "echo", text="первый")),
+        calling(call("call-2", "shout", text="второй"), call("call-3", "echo", text="третий")),
+        failing_reply("at_the_call_of_stream", kind),
+        answer("Никто."),
+    )
+    agent = make_agent(model, probe)
+
+    with pytest.raises(FAILURES[kind]):
+        agent.ask(QUESTION)
+    agent.ask(SECOND_QUESTION)
+
+    assert len(probe.runs) == 3
+    request = model.requests[3]
+    assert roles(request) == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    assert [requested["id"] for requested in requested_calls(request)] == [
+        "call-1",
+        "call-2",
+        "call-3",
+    ]
+    assert results_by_id(request) == {
+        "call-1": "эхо: первый",
+        "call-2": "ЭХО: ВТОРОЙ!",
+        "call-3": "эхо: третий",
+    }
+    assert_no_answer_note(request[-2])
+    assert contents(request, "user") == [QUESTION, SECOND_QUESTION]
+    assert_paired(request)
 
 
 @pytest.mark.parametrize("moment", MOMENTS)
@@ -816,38 +1051,171 @@ def test_model_error_keeps_the_questions_answered_before(moment: str) -> None:
     ]
 
 
+@pytest.mark.parametrize("kind", list(FAILURES))
+def test_failure_after_executed_calls_keeps_the_questions_answered_before(kind: str) -> None:
+    model = FakeModel(
+        answer("Иванов Пётр."),
+        calling(call("call-1", "echo", text="привет")),
+        failing_reply("at_the_call_of_stream", kind),
+        answer("Никто."),
+    )
+    agent = make_agent(model, Probe())
+    failed_question = "Вопрос, на котором модель откажет"
+
+    agent.ask(QUESTION)
+    with pytest.raises(FAILURES[kind]):
+        agent.ask(failed_question)
+    agent.ask(SECOND_QUESTION)
+
+    request = model.requests[3]
+    assert roles(request) == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    assert [content(message) for message in request[:4]] == [
+        SYSTEM,
+        QUESTION,
+        "Иванов Пётр.",
+        failed_question,
+    ]
+    assert results_by_id(request) == {"call-1": "эхо: привет"}
+    assert_no_answer_note(request[-2])
+    assert content(request[-1]) == SECOND_QUESTION
+    assert_paired(request)
+
+
+def test_keyboard_interrupt_from_a_tool_leaves_a_result_for_every_call_of_the_answer() -> None:
+    probe = Probe()
+
+    def wait() -> str:
+        probe.ran("wait")
+        raise KeyboardInterrupt
+
+    interrupted = Tool("wait", "Wait for the owner.", {"type": "object", "properties": {}}, wait)
+    model = FakeModel(
+        calling(
+            call("call-a", "echo", text="первый"),
+            ToolCall("call-b", "wait", "{}"),
+            call("call-c", "echo", text="третий"),
+        ),
+        answer("Никто."),
+    )
+    agent = make_agent(model, probe, toolbox=make_toolbox(probe, interrupted))
+
+    with pytest.raises(KeyboardInterrupt):
+        agent.ask(QUESTION)
+    # Прерывание уходит дальше сразу: вызов после прерванного не выполняется.
+    assert probe.runs == [("echo", {"text": "первый"}), ("wait", {})]
+    result = agent.ask(SECOND_QUESTION)
+
+    assert result == "Никто."
+    assert len(probe.runs) == 2
+    request = model.requests[1]
+    assert contents(request, "user") == [QUESTION, SECOND_QUESTION]
+    assert (request[-1]["role"], request[-1]["content"]) == ("user", SECOND_QUESTION)
+    assert [requested["id"] for requested in requested_calls(request)] == [
+        "call-a",
+        "call-b",
+        "call-c",
+    ]
+    # У каждого вызова прерванного ответа есть сообщение `tool`; выполненный — со своим результатом.
+    assert [message["tool_call_id"] for message in tool_messages(request)] == [
+        "call-a",
+        "call-b",
+        "call-c",
+    ]
+    assert results_by_id(request)["call-a"] == "эхо: первый"
+    assert_paired(request)
+
+
 # --- вытеснение --------------------------------------------------------------------------------
 
-# Строк в результате `fetch`: два таких результата в маленькое окно не помещаются.
-BIG = 38
+# Строк в результате `fetch`: один такой результат помещается в маленькое окно, два — нет.
+BIG = 60
 # Вдвое меньше: два помещаются, но вместе с большим — уже нет.
-HALF = 20
+HALF = 30
+# Один такой результат больше всего, что помещается в маленькое окно.
+HUGE = 150
+
+
+def fetching(call_id: str, tag: str, lines: int) -> Any:
+    """Вызов `fetch`, результат которого — `big_text(tag, lines)`."""
+    return call(call_id, "fetch", tag=tag, lines=lines)
 
 
 def test_two_big_results_do_not_fit_the_small_window() -> None:
-    """Предпосылка тестов вытеснения: размеры подобраны под формулу из тикета."""
+    """Предпосылка тестов вытеснения: размеры подобраны под формулу и размер запроса из тикета."""
     limit = budget(SMALL_WINDOW)
-    overhead = len(SYSTEM) + len(QUESTION)
+    big, half = big_text("альфа", BIG), big_text("альфа", HALF)
+    one = fetching("call-0", "альфа", BIG)
 
-    assert limit == 2688
-    assert overhead + len(big_text("альфа", BIG)) < limit
-    assert 2 * len(big_text("альфа", BIG)) > limit
-    assert overhead + 2 * len(big_text("альфа", HALF)) < limit
-    assert len(big_text("альфа", BIG)) + 2 * len(big_text("альфа", HALF)) > limit
+    assert limit == 5376
+    # В размер запроса входят схемы реестра и вызовы, а не только содержимое сообщений.
+    schemas = len(json.dumps(make_toolbox(Probe()).schemas(), ensure_ascii=False))
+    assert planned() == schemas + len(SYSTEM)
+    assert planned(QUESTION, one) == planned() + len(QUESTION) + len("fetch") + len(one.arguments)
+    assert planned(QUESTION, one, big) <= limit - SLACK
+    assert planned(QUESTION, one, big, one, big) > limit
+    assert planned(QUESTION, one, one, one, half, half) <= limit - SLACK
+    assert planned(QUESTION, one, big, one, one, half, half) > limit
+    assert len(big_text("альфа", HUGE)) > limit
+
+
+def test_size_of_a_request_counts_contents_calls_and_schemas() -> None:
+    """Помощник `size` считает ровно то, что названо в тикете."""
+    schemas = make_toolbox(Probe()).schemas()
+    one = fetching("call-0", "альфа", 2)
+    request = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": QUESTION},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-0",
+                    "type": "function",
+                    "function": {"name": "fetch", "arguments": one.arguments},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-0", "content": "ответ tool"},
+    ]
+
+    assert size(request, schemas) == (
+        len(SYSTEM)
+        + len(QUESTION)
+        + len("fetch")
+        + len(one.arguments)
+        + len("ответ tool")
+        + len(json.dumps(schemas, ensure_ascii=False))
+    )
+    assert size(request, schemas) == planned(QUESTION, one, "ответ tool")
+    assert (
+        size(request, [])
+        == size(request, schemas) - len(json.dumps(schemas, ensure_ascii=False)) + 2
+    )
 
 
 def test_old_results_are_replaced_with_marks_when_the_window_is_small() -> None:
     probe = Probe()
     tags = ["альфа", "бета", "гамма"]
+    calls = [fetching(f"call-{number}", tag, BIG) for number, tag in enumerate(tags)]
     originals = {f"call-{number}": big_text(tag, BIG) for number, tag in enumerate(tags)}
-    model = FakeModel(
-        *(
-            calling(call(f"call-{number}", "fetch", tag=tag, lines=BIG))
-            for number, tag in enumerate(tags)
-        ),
-        answer("Готово."),
-    )
+    model = FakeModel(*(calling(one) for one in calls), answer("Готово."))
     agent = make_agent(model, probe, context_window=SMALL_WINDOW)
+    limit = budget(SMALL_WINDOW)
+    big = originals["call-0"]
+    # Один целый результат помещается с запасом, два — нет; один целый и две пометки помещаются.
+    assert planned(QUESTION, calls[0], big) <= limit - SLACK
+    assert planned(QUESTION, *calls[:2], big, big) > limit
+    assert planned(QUESTION, *calls, big) + 2 * MARK_ROOM <= limit
 
     result = agent.ask(QUESTION)
 
@@ -855,8 +1223,8 @@ def test_old_results_are_replaced_with_marks_when_the_window_is_small() -> None:
     assert len(probe.runs) == 3
     assert len(model.requests) == 4
     states = [
-        assert_fits(request, question=QUESTION, originals=originals, window=SMALL_WINDOW)
-        for request in model.requests
+        assert_request_fits(model, number, question=QUESTION, originals=originals)
+        for number in range(4)
     ]
     assert states == [
         {},
@@ -874,21 +1242,29 @@ def test_old_results_are_replaced_with_marks_when_the_window_is_small() -> None:
 
 def test_all_results_of_the_last_answer_with_calls_stay_intact() -> None:
     probe = Probe()
+    calls = [
+        fetching("call-0", "альфа", BIG),
+        fetching("call-1", "бета", HALF),
+        fetching("call-2", "гамма", HALF),
+    ]
     originals = {
         "call-0": big_text("альфа", BIG),
         "call-1": big_text("бета", HALF),
         "call-2": big_text("гамма", HALF),
     }
     model = FakeModel(
-        calling(call("call-0", "fetch", tag="альфа", lines=BIG)),
-        calling(
-            call("call-1", "fetch", tag="бета", lines=HALF),
-            call("call-2", "fetch", tag="гамма", lines=HALF),
-        ),
+        calling(calls[0]),
+        calling(calls[1], calls[2]),
         answer("Готово."),
         answer("Никто."),
     )
     agent = make_agent(model, probe, context_window=SMALL_WINDOW)
+    limit = budget(SMALL_WINDOW)
+    # Все три результата целыми не помещаются; с пометкой на месте старого — с запасом, и на
+    # втором вопросе тоже.
+    assert planned(QUESTION, *calls, *originals.values()) > limit
+    kept = [QUESTION, *calls, originals["call-1"], originals["call-2"], "Готово.", SECOND_QUESTION]
+    assert planned(*kept) + MARK_ROOM <= limit - SLACK
 
     agent.ask(QUESTION)
     agent.ask(SECOND_QUESTION)
@@ -896,15 +1272,139 @@ def test_all_results_of_the_last_answer_with_calls_stay_intact() -> None:
     assert len(model.requests) == 4
     expected = {"call-0": "mark", "call-1": "intact", "call-2": "intact"}
     states = [
-        assert_fits(request, question=QUESTION, originals=originals, window=SMALL_WINDOW)
-        for request in model.requests[:3]
+        assert_request_fits(model, number, question=QUESTION, originals=originals)
+        for number in range(3)
     ]
     assert states == [{}, {"call-0": "intact"}, expected]
     # И на следующем вопросе последний ответ с вызовами — тот же: его результаты целы.
-    state = assert_fits(
-        model.requests[3], question=SECOND_QUESTION, originals=originals, window=SMALL_WINDOW
-    )
+    state = assert_request_fits(model, 3, question=SECOND_QUESTION, originals=originals)
     assert state == expected
+    assert contents(model.requests[3], "user") == [QUESTION, SECOND_QUESTION]
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        (HALF, ["intact", "intact", "intact"]),
+        (40, ["mark", "intact", "intact"]),
+        (BIG, ["mark", "mark", "intact"]),
+    ],
+    ids=["three_fit", "two_fit", "one_fits"],
+)
+def test_results_of_one_answer_are_marked_from_the_oldest_only_as_far_as_needed(
+    lines: int, expected: list[str]
+) -> None:
+    probe = Probe()
+    tags = ["альфа", "бета", "гамма"]
+    calls = [fetching(f"call-{number}", tag, lines) for number, tag in enumerate(tags)]
+    originals = {f"call-{number}": big_text(tag, lines) for number, tag in enumerate(tags)}
+    model = FakeModel(calling(*calls), answer("Готово."))
+    agent = make_agent(model, probe, context_window=SMALL_WINDOW)
+    limit = budget(SMALL_WINDOW)
+    whole = [originals[f"call-{number}"] for number in range(3) if expected[number] == "intact"]
+    marks = expected.count("mark")
+    # Столько целых результатов помещается с запасом — вместе с пометками на месте остальных.
+    assert planned(QUESTION, *calls, *whole) + marks * MARK_ROOM <= limit - SLACK
+    # А на один больше — уже нет, даже без единого символа на месте остальных.
+    if marks:
+        assert planned(QUESTION, *calls, *whole, originals["call-0"]) > limit
+
+    result = agent.ask(QUESTION)
+
+    assert result == "Готово."
+    assert len(probe.runs) == 3
+    state = assert_request_fits(model, 1, question=QUESTION, originals=originals)
+    assert [state[f"call-{number}"] for number in range(3)] == expected
+
+
+def test_older_questions_are_removed_before_results_of_the_last_answer_are_touched() -> None:
+    probe = Probe()
+    earlier = "Вопрос, заданный раньше?"
+    said = big_text("сказано", 45)
+    calls = [fetching("call-0", "альфа", 40), fetching("call-1", "бета", 40)]
+    originals = {"call-0": big_text("альфа", 40), "call-1": big_text("бета", 40)}
+    model = FakeModel(answer(said), calling(*calls), answer("Готово."))
+    agent = make_agent(model, probe, context_window=SMALL_WINDOW)
+    limit = budget(SMALL_WINDOW)
+    # Прежний вопрос с ответом и оба результата вместе не помещаются; без прежнего вопроса оба
+    # результата помещаются с запасом. Пометка на месте старшего результата тоже уместила бы
+    # запрос — но результаты последнего ответа трогаются, только когда иначе не уместить.
+    assert planned(earlier, said, QUESTION) <= limit - SLACK
+    assert planned(earlier, said, QUESTION, *calls, *originals.values()) > limit
+    assert planned(QUESTION, *calls, *originals.values()) <= limit - SLACK
+    assert planned(earlier, said, QUESTION, *calls, originals["call-1"]) + MARK_ROOM <= limit
+
+    agent.ask(earlier)
+    agent.ask(QUESTION)
+
+    assert len(model.requests) == 3
+    # Пока переписка помещается, прежний вопрос на месте.
+    assert [content(message) for message in model.requests[1]] == [SYSTEM, earlier, said, QUESTION]
+    state = assert_request_fits(model, 2, question=QUESTION, originals=originals)
+    assert state == {"call-0": "intact", "call-1": "intact"}
+    texts = [content(message) for message in model.requests[2]]
+    assert earlier not in texts
+    assert all(said.split("\n")[0] not in text for text in texts)
+    assert roles(model.requests[2]) == ["system", "user", "assistant", "tool", "tool"]
+
+
+def test_the_very_last_result_stays_intact_when_the_request_cannot_fit() -> None:
+    probe = Probe()
+    calls = [fetching("call-0", "альфа", BIG), fetching("call-1", "бета", HUGE)]
+    originals = {"call-0": big_text("альфа", BIG), "call-1": big_text("бета", HUGE)}
+    model = FakeModel(calling(*calls), answer("Готово."))
+    agent = make_agent(model, probe, context_window=SMALL_WINDOW)
+    # Последний результат один больше всего, что помещается в окно: запрос уместить нельзя.
+    assert len(originals["call-1"]) > budget(SMALL_WINDOW)
+
+    result = agent.ask(QUESTION)
+
+    assert result == "Готово."
+    assert len(probe.runs) == 2
+    state = assert_request_fits(
+        model, 1, question=QUESTION, originals=originals, within_budget=False
+    )
+    assert state == {"call-0": "mark", "call-1": "intact"}
+
+
+def test_result_shorter_than_the_mark_is_left_as_it_was() -> None:
+    probe = Probe()
+    calls = [
+        # Пустой результат короче любой пометки: она не пуста.
+        fetching("call-0", "пусто", 0),
+        call("call-1", "echo", text="а"),
+        fetching("call-2", "альфа", BIG),
+        fetching("call-3", "бета", BIG),
+        fetching("call-4", "гамма", BIG),
+    ]
+    originals = {
+        "call-0": "",
+        "call-1": "эхо: а",
+        "call-2": big_text("альфа", BIG),
+        "call-3": big_text("бета", BIG),
+        "call-4": big_text("гамма", BIG),
+    }
+    model = FakeModel(*(calling(one) for one in calls), answer("Готово."))
+    agent = make_agent(model, probe, context_window=SMALL_WINDOW)
+    limit = budget(SMALL_WINDOW)
+    big = originals["call-4"]
+    assert planned(QUESTION, *calls, big, big) > limit
+    assert planned(QUESTION, *calls, big) + 4 * MARK_ROOM <= limit
+
+    result = agent.ask(QUESTION)
+
+    assert result == "Готово."
+    assert len(model.requests) == 6
+    # Короткий результат либо цел, либо заменён пометкой не длиннее его: это проверяет
+    # `assert_mark`.
+    states = [
+        assert_request_fits(model, number, question=QUESTION, originals=originals)
+        for number in range(6)
+    ]
+    last = states[5]
+    assert (last["call-2"], last["call-3"], last["call-4"]) == ("mark", "mark", "intact")
+    assert last["call-0"] == "intact"
+    assert results_by_id(model.requests[5])["call-0"] == ""
 
 
 def test_nothing_is_replaced_while_the_conversation_fits_the_window() -> None:
@@ -931,18 +1431,18 @@ def test_oldest_questions_are_removed_with_their_answers_when_there_is_nothing_t
 ) -> None:
     questions = [f"Вопрос номер {number}?" for number in range(4)]
     limit = budget(SMALL_WINDOW)
-    length = 22 * 40 - 1
+    length = 45 * 40 - 1
     if excess is not None:
-        # Переписка шире окна на несколько символов: убрать один только вопрос было бы «достаточно».
-        length = (limit + excess - len(SYSTEM) - sum(map(len, questions))) // 3 + 1
-    answers = [big_text(f"ответ{number}", 22)[:length] for number in range(3)]
+        # Запрос шире окна на несколько символов: убрать один только вопрос было бы «достаточно».
+        length = (limit + excess - planned(*questions)) // 3 + 1
+    answers = [big_text(f"ответ{number}", 50)[:length] for number in range(3)]
     assert all(len(text) == length for text in answers)
     model = FakeModel(*(answer(text) for text in answers), answer("Конец."))
     agent = make_agent(model, Probe(), context_window=SMALL_WINDOW)
     # Три вопроса с двумя ответами помещаются, четыре с тремя — нет; последняя пара помещается.
-    kept = len(SYSTEM) + sum(map(len, questions[:3])) + sum(map(len, answers[:2]))
+    kept = planned(*questions[:3], *answers[:2])
     assert kept < limit - 500
-    over = kept + len(answers[2]) + len(questions[3]) - limit
+    over = planned(*questions, *answers) - limit
     assert over > 0
     if excess is not None:
         assert over < len(questions[0])
@@ -960,7 +1460,7 @@ def test_oldest_questions_are_removed_with_their_answers_when_there_is_nothing_t
         questions[2],
     ]
     request = model.requests[3]
-    assert_fits(request, question=questions[3], originals={}, window=SMALL_WINDOW)
+    assert_request_fits(model, 3, question=questions[3], originals={})
     texts = [content(message) for message in request]
     # Самый старый вопрос убран целиком: ни его самого, ни ответа на него.
     assert questions[0] not in texts
@@ -973,29 +1473,33 @@ def test_oldest_questions_are_removed_with_their_calls_when_marks_are_not_enough
     probe = Probe()
     turns = 5
     questions = [f"Вопрос номер {number}?" for number in range(turns + 1)]
-    answers = [big_text(f"ответ{number}", 9) for number in range(turns)]
+    answers = [big_text(f"ответ{number}", 12) for number in range(turns)]
     tags = ["альфа", "бета", "гамма", "дельта", "эпсилон"]
-    lines = 25
+    lines = 50
+    calls = [fetching(f"call-{number}", tag, lines) for number, tag in enumerate(tags)]
     originals = {f"call-{number}": big_text(tag, lines) for number, tag in enumerate(tags)}
     replies: list[Reply] = []
-    for number, tag in enumerate(tags):
-        replies.append(calling(call(f"call-{number}", "fetch", tag=tag, lines=lines)))
+    for number in range(turns):
+        replies.append(calling(calls[number]))
         replies.append(answer(answers[number]))
     model = FakeModel(*replies, answer("Конец."))
     agent = make_agent(model, probe, context_window=SMALL_WINDOW)
     limit = budget(SMALL_WINDOW)
-    result = len(originals["call-0"])
-    assert all(len(text) == result for text in originals.values())
-    # Третий вопрос: с двумя целыми результатами переписка не помещается, с одним — с запасом.
-    third = len(SYSTEM) + sum(map(len, questions[:3])) + sum(map(len, answers[:2])) + 2 * result
-    assert limit < third < limit + result - 700
-    # Шестой вопрос: даже без единого символа старых результатов переписка не помещается —
-    # результат последнего ответа с вызовами трогать нельзя.
-    untouchable = len(SYSTEM) + sum(map(len, questions)) + sum(map(len, answers))
-    assert untouchable + result > limit
+    result = originals["call-0"]
+    assert all(len(text) == len(result) for text in originals.values())
+    # Второй вопрос: первый с вызовом, результатом и ответом помещается с запасом.
+    assert planned(questions[0], calls[0], result, answers[0], questions[1]) <= limit - SLACK
+    # Третий вопрос: с двумя целыми результатами запрос не помещается, с одним целым и пометкой
+    # на месте другого — помещается.
+    third = planned(*questions[:3], *calls[:2], *answers[:2])
+    assert third + 2 * len(result) > limit
+    assert third + len(result) + MARK_ROOM <= limit
+    # Шестой вопрос: даже без единого символа старых результатов запрос не помещается —
+    # а результат последнего ответа с вызовами остаётся, пока запрос можно уместить без него.
+    assert planned(*questions, *calls, *answers, result) > limit
     # А один пятый вопрос с вызовом и ответом помещается с запасом.
-    fifth = len(SYSTEM) + len(questions[4]) + result + len(answers[4]) + len(questions[5])
-    assert fifth < limit - 700
+    fifth = planned(questions[4], calls[4], result, answers[4], questions[5])
+    assert fifth <= limit - SLACK
 
     for question in questions:
         agent.ask(question)
@@ -1003,10 +1507,8 @@ def test_oldest_questions_are_removed_with_their_calls_when_marks_are_not_enough
     assert len(model.requests) == 2 * turns + 1
     assert len(probe.runs) == turns
     states = [
-        assert_fits(
-            request, question=questions[number // 2], originals=originals, window=SMALL_WINDOW
-        )
-        for number, request in enumerate(model.requests)
+        assert_request_fits(model, number, question=questions[number // 2], originals=originals)
+        for number in range(len(model.requests))
     ]
     # Первый вопрос ещё помещается целиком, когда задан второй.
     assert [content(message) for message in model.requests[2]] == [
@@ -1030,6 +1532,82 @@ def test_oldest_questions_are_removed_with_their_calls_when_marks_are_not_enough
     assert "call-0" not in [requested["id"] for requested in requested_calls(request)]
     # Последний из прежних вопросов остаётся целиком: вызов, его результат и ответ.
     assert texts[-5:] == [questions[4], "", originals["call-4"], answers[4], questions[5]]
+
+
+def test_long_arguments_are_evicted_with_the_oldest_questions() -> None:
+    probe = Probe()
+
+    def save(text: str) -> str:
+        probe.ran("save", text=text)
+        return "Сохранено."
+
+    parameters = {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+    }
+    toolbox = make_toolbox(probe, Tool("save", "Store the text.", parameters, save))
+    turns = 4
+    questions = [f"Вопрос номер {number}?" for number in range(turns)]
+    notes = [big_text(f"заметка{number}", 28) for number in range(turns)]
+    calls = [call(f"call-{number}", "save", text=notes[number]) for number in range(turns)]
+    answers = [f"Записал заметку {number}." for number in range(turns)]
+    originals = {f"call-{number}": "Сохранено." for number in range(turns)}
+    replies: list[Reply] = []
+    for number in range(turns):
+        replies.append(calling(calls[number]))
+        replies.append(answer(answers[number]))
+    model = FakeModel(*replies)
+    agent = make_agent(model, probe, toolbox=toolbox, context_window=SMALL_WINDOW)
+    limit = budget(SMALL_WINDOW)
+    saved = "Сохранено."
+    # Место занимают аргументы вызовов, а не результаты.
+    assert all(len(one.arguments) > 100 * len(saved) for one in calls)
+    # Три вопроса с вызовами и ответами и четвёртый вопрос помещаются с запасом.
+    three = [*questions[:3], *calls[:3], *[saved] * 3, *answers[:3]]
+    assert planned(*three, questions[3], toolbox=toolbox) <= limit - SLACK
+    # С четвёртым вызовом запрос не помещается, даже если бы от результатов не осталось ничего:
+    # пометки тут не помогут.
+    assert planned(*questions, *calls, *answers[:3], toolbox=toolbox) > limit
+
+    for question in questions:
+        agent.ask(question)
+
+    assert len(model.requests) == 2 * turns
+    assert len(probe.runs) == turns
+    for number in range(len(model.requests)):
+        assert_request_fits(model, number, question=questions[number // 2], originals=originals)
+    # Пока запрос помещается, вся переписка на месте.
+    assert contents(model.requests[6], "user") == questions
+    assert [
+        json.loads(requested["function"]["arguments"])
+        for requested in requested_calls(model.requests[6])
+    ] == [{"text": note} for note in notes[:3]]
+    # После четвёртого вызова самый старый вопрос убран вместе с вызовом и его аргументами.
+    request = model.requests[7]
+    assert questions[0] not in contents(request, "user")
+    kept_calls = requested_calls(request)
+    assert "call-0" not in [requested["id"] for requested in kept_calls]
+    assert "call-0" not in results_by_id(request)
+    assert all("заметка0" not in requested["function"]["arguments"] for requested in kept_calls)
+    assert all("заметка0" not in content(message) for message in request)
+    # Последний из прежних вопросов и текущий — целиком, с аргументами вызовов.
+    assert contents(request, "user")[-2:] == [questions[2], questions[3]]
+    assert [requested["id"] for requested in kept_calls][-2:] == ["call-2", "call-3"]
+    assert [json.loads(requested["function"]["arguments"]) for requested in kept_calls[-2:]] == [
+        {"text": notes[2]},
+        {"text": notes[3]},
+    ]
+    assert roles(request)[-7:] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+    ]
+    assert content(request[-4]) == answers[2]
 
 
 # --- без функций обратной связи ----------------------------------------------------------------
