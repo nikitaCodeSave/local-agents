@@ -90,23 +90,15 @@ class Root:
             raise ToolError(f"{rel} cannot be changed: {error.strerror or error}.") from None
 
 
-def format_warning(
-    check: FormatCheck | None, rel: str, old_text: str, new_text: str, *, refusal: str
-) -> str:
-    """Решение проверки формата об изменении файла.
-
-    Пустая строка — формат цел. Предупреждение для результата tool — формат был сломан и до
-    изменения. `ToolError`, начатая с `refusal`, — формат ломает само изменение.
-    """
-    if check is None:
-        return ""
-    problems = list(check(rel, new_text))
+def format_warning(rel: str, problems: Sequence[str]) -> str:
+    """Предупреждение для результата tool о файле со сломанным форматом; пусто, если он цел."""
     if not problems:
         return ""
-    listed = "".join(f"\n- {problem}" for problem in problems)
-    if not check(rel, old_text):
-        raise ToolError(f"{refusal} because it would break the format of {rel}:{listed}")
-    return f"\nWarning: the format of {rel} has problems:{listed}"
+    return f"\nWarning: the format of {rel} has problems:{_bulleted(problems)}"
+
+
+def _bulleted(items: Sequence[str]) -> str:
+    return "".join(f"\n- {item}" for item in items)
 
 
 class _Files:
@@ -266,14 +258,16 @@ class _Files:
             )
         new_text = text.replace(old_string, new_string, 1)
 
-        try:
-            warning = format_warning(
-                self.check, rel, text, new_text, refusal="The edit was not applied"
-            )
-        except ToolError as error:
-            raise ToolError(
-                f"{error}\nThe file is unchanged. Fix new_string and try again."
-            ) from None
+        warning = ""
+        if self.check is not None:
+            problems = list(self.check(rel, new_text))
+            if problems and not self.check(rel, text):
+                raise ToolError(
+                    f"The edit was not applied because it would break the format of "
+                    f"{rel}:{_bulleted(problems)}\n"
+                    "The file is unchanged. Fix new_string and try again."
+                )
+            warning = format_warning(rel, problems)
         self.root.write_text(target, new_text)
         return (
             f"Edited {rel}: replaced {_count_lines(old_string)} line(s) with "
@@ -437,10 +431,7 @@ def write_atomic(target: Path, text: str) -> None:
     mode = stat.S_IMODE(target.stat().st_mode)
     handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(text.encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
+        _write_synced(handle, text)
         os.chmod(temporary, mode)
         os.replace(temporary, target)
     except BaseException:
@@ -459,14 +450,19 @@ def create_atomic(target: Path, text: str) -> None:
     # Права — как у обычного нового файла: 0o666 за вычетом umask.
     handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(text.encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
+        _write_synced(handle, text)
         os.link(temporary, target)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+
+
+def _write_synced(handle: int, text: str) -> None:
+    """Пишет текст в открытый файл и дожидается, пока он окажется на диске."""
+    with os.fdopen(handle, "wb") as stream:
+        stream.write(text.encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 # --- описания для модели -------------------------------------------------------------------

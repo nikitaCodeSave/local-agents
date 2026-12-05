@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -21,11 +22,11 @@ from local_agents.filetools import Root, create_atomic, file_tools, format_warni
 from local_agents.toolkit import Tool, ToolError
 
 SECTIONS = ("Контактные данные", "Факты", "Журнал")
-_JOURNAL = SECTIONS[2]
+_CONTACT_DATA, _FACTS, _JOURNAL = SECTIONS
 
 BASE_INSTRUCTIONS = """\
 База Контактов — каталог с файлами Markdown, по одному файлу на Контакт. Файл назван по имени \
-Контакта: «Иванов Пётр Сергеевич.md». У тёзок в скобках стоит уточнение: \
+Контакта: «Иванов Пётр Сергеевич.md». У тёзок в скобках стоит Уточнение: \
 «Иванов Пётр (юрист).md». Имя файла задаётся при создании и не меняется.
 
 Пример файла Контакта:
@@ -75,7 +76,7 @@ new_string.
 
 def check_contact_format(path: str, text: str) -> list[str]:
     """Проблемы формата файла Контакта; пусто — формат цел. Файлы не на `.md` не проверяются."""
-    if not path.lower().endswith(".md"):
+    if not _is_markdown(path):
         return []
     lines = [line.rstrip() for line in _nfc(text).split("\n")]
     problems: list[str] = []
@@ -84,7 +85,7 @@ def check_contact_format(path: str, text: str) -> list[str]:
     if not (first.startswith("# ") and first[2:].strip()):
         problems.append("The first line must be the heading with the name: '# <name>'.")
 
-    found = {section: _section_lines(lines, section) for section in SECTIONS}
+    found = {section: _heading_indexes(lines, section) for section in SECTIONS}
     for section, places in found.items():
         if not places:
             problems.append(f"The section heading '## {section}' is missing.")
@@ -102,7 +103,7 @@ def check_contact_format(path: str, text: str) -> list[str]:
         start = found[_JOURNAL][0]
         for index in range(start + 1, _section_end(lines, start)):
             line = lines[index]
-            if line.startswith("### ") and _parse_iso(line[4:].strip()) is None:
+            if _is_entry_heading(line) and _entry_day(line) is None:
                 problems.append(
                     f"The journal entry heading {line!r} is not a date; "
                     "it must look like '### YYYY-MM-DD'."
@@ -173,16 +174,21 @@ class _Contacts:
         if "/" in clarification or "\x00" in clarification:
             raise ToolError(f"clarification {clarification!r} must not contain '/'.")
 
-        data = [_phone_line(item) for item in _items("phones", phones, _LIST_SEPARATORS)]
-        data += [_email_line(item) for item in _items("emails", emails, _LIST_SEPARATORS)]
+        data_lines = [_phone_line(item) for item in _items("phones", phones, _LIST_SEPARATORS)]
+        data_lines += [_email_line(item) for item in _items("emails", emails, _LIST_SEPARATORS)]
         if birthday.strip():
-            born = _parse_date(birthday)
+            born = _given_date(birthday)
             if born is None:
                 raise ToolError(
                     f"birthday {birthday!r} is not a calendar date. Pass it as YYYY-MM-DD."
                 )
-            data.append(f"- день рождения: {born.isoformat()}")
-        fact_lines = [f"- {fact}" for item in _items("facts", facts, "\n") if (fact := _fact(item))]
+            data_lines.append(f"- день рождения: {born.isoformat()}")
+        fact_lines = [
+            f"- {fact}"
+            for item in _items("facts", facts, "\n")
+            for line in item.split("\n")
+            if (fact := _fact(line))
+        ]
 
         file_name = f"{name} ({clarification}).md" if clarification else f"{name}.md"
         namesakes = self._namesakes(name)
@@ -200,13 +206,13 @@ class _Contacts:
             [
                 f"# {name}",
                 "",
-                f"## {SECTIONS[0]}",
-                *data,
+                f"## {_CONTACT_DATA}",
+                *data_lines,
                 "",
-                f"## {SECTIONS[1]}",
+                f"## {_FACTS}",
                 *fact_lines,
                 "",
-                f"## {SECTIONS[2]}",
+                f"## {_JOURNAL}",
                 "",
             ]
         )
@@ -217,54 +223,77 @@ class _Contacts:
                 f"{file_name} already exists. Call create_contact again with a clarification."
             ) from None
         except OSError as error:
-            raise ToolError(f"{file_name} cannot be created: {error.strerror or error}.") from None
+            raise ToolError(
+                f"{file_name} cannot be created: {error.strerror or error}. "
+                "Try a shorter name without special characters."
+            ) from None
         return f"Created {file_name}."
 
     def add_entry(self, path: str, text: str, date: str = "") -> str:
-        target = self._contact_file(path)
+        target = self._contact_file(path, add_extension=True)
         rel = self.root.relative(target)
         body = text.strip()
         if not body:
             raise ToolError("text is empty. Pass the text of the journal entry.")
-        day = _parse_date(date) if date.strip() else self.today()
+        # Заголовок внутри записи разрезал бы «Журнал»: следующие записи встали бы не туда.
+        heading = next((line for line in body.split("\n") if _HEADING_LINE.match(line)), None)
+        if heading is not None:
+            raise ToolError(
+                f"text has the heading line {heading!r}, which would break the format of "
+                f"{rel}. The file is unchanged. An entry is plain text: remove the leading "
+                "'#' from that line and try again."
+            )
+        day = _given_date(date) if date.strip() else self.today()
         if day is None:
             raise ToolError(f"date {date!r} is not a calendar date. Pass it as YYYY-MM-DD.")
 
-        old_text = self.root.read_text(target)
-        new_text = _with_entry(old_text, rel, day, body)
-        try:
-            warning = format_warning(
-                check_contact_format, rel, old_text, new_text, refusal="The entry was not added"
-            )
-        except ToolError as error:
-            raise ToolError(f"{error}\nThe file is unchanged. Fix text and try again.") from None
+        new_text = _with_entry(self.root.read_text(target), rel, day, body)
         self.root.write_text(target, new_text)
+        # Сама запись формат не ломает; предупреждение — о файле, сломанном до неё.
+        warning = format_warning(rel, check_contact_format(rel, new_text))
         return f"Added the entry dated {day.isoformat()} to {rel}.{warning}"
 
     def delete(self, path: str) -> str:
         target = self._contact_file(path)
         rel = self.root.relative(target)
-        if any(part.startswith(".") for part in Path(rel).parts):
-            raise ToolError(f"{rel} is a hidden file, not a contact, and cannot be deleted.")
-        if not rel.lower().endswith(".md"):
-            raise ToolError(
-                f"{rel} is not a contact file: contact files end with '.md'. Nothing is deleted."
-            )
         if Path(self.root.path, path).is_symlink():
-            raise ToolError(f"{path!r} is a link, not a contact file. Nothing is deleted.")
+            raise ToolError(
+                f"{path!r} is a link, not a contact file. Nothing is deleted. "
+                f"The contact file itself is {rel}."
+            )
         try:
             target.unlink()
         except OSError as error:
-            raise ToolError(f"{rel} cannot be deleted: {error.strerror or error}.") from None
+            raise ToolError(
+                f"{rel} cannot be deleted: {error.strerror or error}. "
+                "Tell the user that the file is still there."
+            ) from None
         return f"Deleted {rel}."
 
     # --- общее -------------------------------------------------------------------------
 
-    def _contact_file(self, path: str) -> Path:
-        """Существующий файл внутри Базы."""
+    def _contact_file(self, path: str, *, add_extension: bool = False) -> Path:
+        """Существующий файл Контакта внутри Базы: `.md`, без имён с точкой в начале пути."""
         target = self.root.resolve(path)
+        if add_extension and not target.exists() and not _is_markdown(path):
+            # Имя Контакта вместо имени файла — намерение очевидно.
+            path += ".md"
+            target = self.root.resolve(path)
         if target.is_dir():
             raise ToolError(f"{path!r} is a folder, not a contact file. Use glob to find the file.")
+        rel = self.root.relative(target)
+        # Точка проверяется и в переданном пути: скрытое имя может вести к обычному файлу.
+        given = os.path.relpath(path, self.root.path) if os.path.isabs(path) else path
+        parts = (*Path(given).parts, *Path(rel).parts)
+        if any(part.startswith(".") and part not in (".", "..") for part in parts):
+            raise ToolError(
+                f"{path!r} is a hidden file, not a contact file. Use glob to find contact files."
+            )
+        if not _is_markdown(rel):
+            raise ToolError(
+                f"{path!r} is not a contact file: contact files end with '.md'. "
+                "Use glob to find contact files."
+            )
         if not target.exists():
             raise ToolError(f"File {path!r} does not exist. Use glob to find files by name.")
         return target
@@ -273,9 +302,16 @@ class _Contacts:
         """Файлы в корне Базы с именем `<имя>.md` или `<имя> (<уточнение>).md`."""
         wanted = _name_key(name)
         found: list[str] = []
-        for existing in os.listdir(self.root.path):
+        try:
+            names = os.listdir(self.root.path)
+        except OSError as error:
+            raise ToolError(
+                f"The base directory cannot be read: {error.strerror or error}. "
+                "Tell the user that the contact was not created."
+            ) from None
+        for existing in names:
             key = _name_key(existing)
-            if existing.startswith(".") or not key.endswith(".md"):
+            if existing.startswith(".") or not _is_markdown(existing):
                 continue
             stem = key[: -len(".md")]
             if stem == wanted or (stem.startswith(f"{wanted} (") and stem.endswith(")")):
@@ -293,6 +329,10 @@ _PHONE_NUMBER = re.compile(r"\+?[\s(]*[0-9](?:[0-9\s().\-–—]*[0-9])?")
 _LABEL_EDGES = " \t:()[],.-–—"
 _PHONE_WORDS = ("телефон", "phone")
 _LIST_MARKER = re.compile(r"[-*•]\s+")
+# Заголовок первого–третьего уровня: такие строки задают структуру файла Контакта.
+_HEADING_LINE = re.compile(r"#{1,3}\s")
+# Столько цифр в пометке телефона — уже второй номер, а не «рабочий 2» или «до 18:00».
+_SECOND_NUMBER_DIGITS = 5
 
 
 def _nfc(text: str) -> str:
@@ -313,7 +353,11 @@ def _one_line(text: str) -> str:
     return " ".join(_nfc(text).split())
 
 
-def _section_lines(lines: list[str], section: str) -> list[int]:
+def _is_markdown(name: str) -> bool:
+    return name.lower().endswith(".md")
+
+
+def _heading_indexes(lines: list[str], section: str) -> list[int]:
     """Номера строк с заголовком `## <section>`."""
     return [
         index
@@ -330,7 +374,17 @@ def _section_end(lines: list[str], start: int) -> int:
     return len(lines)
 
 
-def _parse_iso(text: str) -> date | None:
+def _is_entry_heading(line: str) -> bool:
+    return line.startswith("### ")
+
+
+def _entry_day(line: str) -> date | None:
+    """Дата Записи журнала из её заголовка; `None`, если строка — не заголовок с датой."""
+    return _file_date(line[4:].strip()) if _is_entry_heading(line) else None
+
+
+def _file_date(text: str) -> date | None:
+    """Дата в том виде, в каком она хранится в файле: строго `ГГГГ-ММ-ДД`."""
     match = _ISO_DATE.fullmatch(text)
     if match is None:
         return None
@@ -338,12 +392,12 @@ def _parse_iso(text: str) -> date | None:
     return _calendar_date(year, month, day)
 
 
-def _parse_date(text: str) -> date | None:
-    """Дата из `ГГГГ-ММ-ДД` или `ДД.ММ.ГГГГ`; иначе `None`."""
+def _given_date(text: str) -> date | None:
+    """Дата, как её прислала модель: `ГГГГ-ММ-ДД` или `ДД.ММ.ГГГГ`; иначе `None`."""
     text = text.strip()
     match = _DOTTED_DATE.fullmatch(text)
     if match is None:
-        return _parse_iso(text)
+        return _file_date(text)
     day, month, year = (int(part) for part in match.groups())
     return _calendar_date(year, month, day)
 
@@ -356,7 +410,7 @@ def _calendar_date(year: int, month: int, day: int) -> date | None:
 
 
 def _items(parameter: str, value: Any, separators: str) -> list[str]:
-    """Элементы параметра-массива. Модель может прислать и строку — её делят `separators`."""
+    """Элементы параметра-массива. Строку, присланную вместо массива, делят `separators`."""
     if isinstance(value, str) and value.lstrip().startswith("["):
         # Массив, закодированный в JSON ещё раз.
         try:
@@ -367,35 +421,37 @@ def _items(parameter: str, value: Any, separators: str) -> list[str]:
             value = decoded
     if value is None:
         return []
-    if not isinstance(value, list):
+    if isinstance(value, str):
+        value = re.split(f"[{re.escape(separators)}]", value)
+    elif not isinstance(value, list):
         value = [value]
     items: list[str] = []
     for item in value:
-        if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+        if isinstance(item, float) and item.is_integer():
+            item = int(item)
+        if isinstance(item, bool) or not isinstance(item, (str, int)):
             raise ToolError(
                 f"Parameter {parameter!r} must be an array of strings, got an item "
                 f"{json.dumps(item, ensure_ascii=False, default=str)}."
             )
-        parts = re.split(f"[{re.escape(separators)}]", str(item))
-        items += [part.strip() for part in parts if part.strip()]
+        if str(item).strip():
+            items.append(str(item).strip())
     return items
 
 
 def _phone_line(item: str) -> str:
     """Строка Контактных данных из элемента `phones`: номер и, если есть, пометка при нём."""
     # Номер — тот кусок, где больше цифр: цифра может стоять и в пометке («рабочий 2»).
-    numbers = sorted(
-        _PHONE_NUMBER.finditer(item), key=lambda match: sum(c.isdigit() for c in match.group())
-    )
-    try:
-        if not numbers:
-            raise ValueError(f"{item!r} has no digits, so it is not a phone number")
-        number = normalize_phone(numbers[-1].group())
-    except ValueError:
+    numbers = sorted(_PHONE_NUMBER.finditer(item), key=lambda match: _digit_count(match.group()))
+    number = None
+    if numbers and all(_digit_count(m.group()) < _SECOND_NUMBER_DIGITS for m in numbers[:-1]):
+        with contextlib.suppress(ValueError):
+            number = normalize_phone(numbers[-1].group())
+    if number is None:
         raise ToolError(
-            f"phones item {item!r} is not a phone number. Pass one number per item, "
+            f"phones item {item!r} is not one phone number. Pass one number per item, "
             "at most 15 digits, for example '+7 916 123-45-67'."
-        ) from None
+        )
     label = item[: numbers[-1].start()] + " " + item[numbers[-1].end() :]
     label = label.strip(_LABEL_EDGES)
     for word in _PHONE_WORDS:
@@ -403,6 +459,10 @@ def _phone_line(item: str) -> str:
             label = label[len(word) :].strip(_LABEL_EDGES)
     label = _one_line(label)
     return f"- телефон ({label}): {number}" if label else f"- телефон: {number}"
+
+
+def _digit_count(text: str) -> int:
+    return sum(char.isdigit() for char in text)
 
 
 def _email_line(item: str) -> str:
@@ -424,19 +484,21 @@ def _fact(line: str) -> str:
 def _with_entry(text: str, rel: str, day: date, body: str) -> str:
     """Текст файла с новой Записью журнала на её месте по дате; остальное не меняется."""
     lines = text.split("\n")
-    journal = next(iter(_section_lines([line.rstrip() for line in lines], _JOURNAL)), None)
-    if journal is None:
+    journals = _heading_indexes([line.rstrip() for line in lines], _JOURNAL)
+    if len(journals) != 1:
+        found = "no section" if not journals else f"{len(journals)} sections"
         raise ToolError(
-            f"{rel} has no section '## {_JOURNAL}', so there is no place for the entry. "
-            f"Read the file and restore the heading '## {_JOURNAL}' with edit."
+            f"{rel} has {found} '## {_JOURNAL}', so the place for the entry is unclear. "
+            f"The file is unchanged. Read it and leave exactly one heading '## {_JOURNAL}' "
+            "with edit, then try again."
         )
+    journal = journals[0]
     end = _section_end(lines, journal)
     entry = [f"### {day.isoformat()}", *body.split("\n")]
 
     # Новые сверху: запись встаёт перед первой записью с той же или более ранней датой.
     for index in range(journal + 1, end):
-        line = lines[index].rstrip()
-        older = _parse_iso(line[4:].strip()) if line.startswith("### ") else None
+        older = _entry_day(lines[index].rstrip())
         if older is not None and older <= day:
             above = lines[index - 1].strip()
             gap = [""] if above and index - 1 != journal else []
