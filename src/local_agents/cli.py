@@ -1,12 +1,14 @@
 """Программа `contacts`: команды владельца в терминале.
 
 `chat` — разговор с агентом, `import` — перенос контактов с телефона, `undo` — Отмена
-последнего Изменения агента. Сообщения адресованы владельцу и написаны по-русски.
+последнего Изменения агента, `mcp` — сервер для внешних агентов. Сообщения адресованы
+владельцу и написаны по-русски.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 from collections.abc import Sequence
 from typing import NoReturn
@@ -84,7 +86,17 @@ def _undo(_: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-_COMMANDS = {"chat": _chat, "import": _import, "undo": _undo}
+def _mcp(_: argparse.Namespace, settings: Settings) -> int:
+    # Пакет mcp подключается здесь, а не в начале модуля: его загрузка заметна, а остальным
+    # командам он не нужен.
+    from local_agents.mcp_server import serve
+
+    with contextlib.suppress(KeyboardInterrupt):  # владелец остановил сервер
+        serve(settings)
+    return 0
+
+
+_COMMANDS = {"chat": _chat, "import": _import, "undo": _undo, "mcp": _mcp}
 
 
 # --- разбор аргументов ----------------------------------------------------------------------
@@ -135,6 +147,13 @@ def _parser() -> argparse.ArgumentParser:
         "отменить последнее изменение, которое сделал агент или импорт",
         "Возвращает Базу к виду до последнего Изменения агента, которое ещё не отменено. "
         "Ручные правки не трогает. Повторный вызов отменяет предыдущее изменение.",
+    )
+    command(
+        "mcp",
+        "запустить MCP-сервер Базы для внешних агентов (Claude Code, Coddy)",
+        "Запускает MCP-сервер на stdin/stdout: внешний агент получает те же tools для работы "
+        "с Базой, что и чат. Обычно эту команду запускает сам агент — как её подключить, "
+        "написано в README.",
     )
     return parser
 

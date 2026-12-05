@@ -8,10 +8,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -29,6 +32,11 @@ _UNDOES_KEY = "Local-Agents-Undoes"
 _SUBJECT_NAMES = 3
 _SUBJECT_CHARS = 200
 _GIT_TIMEOUT_SECONDS = 30
+# Служебные файлы Истории внутри `.git`: в рабочий каталог Базы они не попадают.
+_LOCK_FILE = "local-agents.lock"
+_PENDING_FILE = "local-agents-pending"
+_LOCK_WAIT_SECONDS = 30
+_LOCK_POLL_SECONDS = 0.02
 
 _NO_GIT = (
     "Программа git не найдена: история изменений Базы не ведётся, отменить изменения агента нельзя."
@@ -76,17 +84,46 @@ class History:
         self._warned: set[str] = set()
         # Изменение агента, коммит которого не прошёл: его нельзя потом записать как ручное.
         self._unrecorded: str | None = None
+        self._lock_depth = 0
 
     def commit_manual_edits(self) -> bool:
         """Коммитит всё изменённое в каталоге Базы как ручные правки владельца."""
-        return self._commit_safely(_MANUAL_LABEL, _Kind.MANUAL)
+        with self._exclusive():
+            return self._commit_safely(_MANUAL_LABEL, _Kind.MANUAL)
 
     def record(self, label: str) -> bool:
         """Коммитит всё изменённое в каталоге Базы как одно изменение агента."""
-        return self._commit_safely(_one_line(label), _Kind.CHANGE)
+        with self._exclusive():
+            return self._commit_safely(_one_line(label), _Kind.CHANGE)
+
+    @contextlib.contextmanager
+    def change(self, label: str) -> Iterator[None]:
+        """Одно Изменение агента: всё, что изменится внутри блока, — один его коммит.
+
+        До блока коммитятся Ручные правки, после — само изменение. Пока блок идёт, другой
+        процесс с той же Базой ждёт. Если блок оборван (прерывание, гибель процесса), пометка
+        о начатом изменении остаётся, и следующее обращение к Истории запишет изменённое
+        как Изменение агента, а не как Ручную правку.
+        """
+        label = _one_line(label)
+        with self._exclusive():
+            # Иначе правка владельца попала бы в коммит агента, и Отмена откатила бы её.
+            self._commit_safely(_MANUAL_LABEL, _Kind.MANUAL)
+            self._set_pending(label)
+            try:
+                yield
+            except Exception:
+                # Изменение не удалось; если оно всё же что-то изменило — это тоже оно.
+                self._commit_safely(label, _Kind.CHANGE)
+                raise
+            self._commit_safely(label, _Kind.CHANGE)
 
     def undo(self) -> str:
         """Отменяет последнее ещё не отменённое изменение агента; возвращает тему его коммита."""
+        with self._exclusive():
+            return self._undo()
+
+    def _undo(self) -> str:
         try:
             if not self._open():
                 raise HistoryError(_NO_GIT)
@@ -119,11 +156,12 @@ class History:
         """Коммитит всё изменённое с темой `<label>: <Контакты>`; `False`, если менять нечего."""
         changed = self._changed_files()
         if not changed:
-            self._unrecorded = None
+            self._forget_unrecorded()
             return False
-        if self._unrecorded is not None and kind is _Kind.MANUAL:
+        unrecorded = self._unrecorded or self._pending()
+        if unrecorded is not None and kind is _Kind.MANUAL:
             # Среди изменённого — изменение агента: отмена должна его найти.
-            label, kind = self._unrecorded, _Kind.CHANGE
+            label, kind = unrecorded, _Kind.CHANGE
         try:
             self._git("add", "--all")
             self._commit(_subject(label, changed), kind)
@@ -132,8 +170,69 @@ class History:
             if kind is _Kind.CHANGE:
                 self._unrecorded = label
             raise
-        self._unrecorded = None
+        self._forget_unrecorded()
         return True
+
+    # --- начатое изменение и очередь процессов -----------------------------------------
+
+    def _set_pending(self, label: str) -> None:
+        """Пометка на диске: агент начал изменение. Переживает гибель процесса."""
+        with contextlib.suppress(OSError):
+            if self._repository.is_dir():
+                (self._repository / _PENDING_FILE).write_text(label, encoding="utf-8")
+
+    def _pending(self) -> str | None:
+        """Метка изменения, которое агент начал и не записал, — возможно, в другом процессе."""
+        try:
+            return (self._repository / _PENDING_FILE).read_text(encoding="utf-8").strip() or None
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def _forget_unrecorded(self) -> None:
+        self._unrecorded = None
+        with contextlib.suppress(OSError):
+            (self._repository / _PENDING_FILE).unlink()
+
+    @contextlib.contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        """Очередь процессов с одной Базой: два агента не пишут Историю вперемешку."""
+        if self._lock_depth:
+            yield  # блокировка уже взята этим объектом
+            return
+        with contextlib.suppress(_GitFailure):
+            self._open()  # файл блокировки лежит в репозитории: он должен существовать
+        lock = self._lock_file()
+        self._lock_depth += 1
+        try:
+            yield
+        finally:
+            self._lock_depth -= 1
+            if lock is not None:
+                os.close(lock)  # закрытие файла снимает блокировку
+
+    def _lock_file(self) -> int | None:
+        """Открытый и заблокированный файл; `None` — блокировки нет (нет репозитория)."""
+        try:
+            if not self._repository.is_dir():
+                return None
+            lock = os.open(self._repository / _LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            return None  # каталог недоступен: о нём скажет сама операция с Историей
+        deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock
+            except OSError:
+                if time.monotonic() > deadline:
+                    os.close(lock)
+                    self._warn_once(
+                        "Другая программа слишком долго держит Базу занятой; работа идёт "
+                        "без очереди, и История может записаться неточно. Проверьте, не запущены "
+                        "ли одновременно чат и MCP-сервер."
+                    )
+                    return None
+                time.sleep(_LOCK_POLL_SECONDS)
 
     def _commit(self, subject: str, kind: _Kind, *, undoes: str | None = None) -> None:
         trailers = f"{_KIND_KEY}: {kind}"
@@ -219,7 +318,11 @@ class History:
         if shutil.which(self._program) is None:
             self._warn_once(_NO_GIT)
             return False
-        if not self._repository.exists():
+        try:
+            initialised = self._repository.exists()
+        except OSError as error:
+            raise _GitFailure(f"каталог Базы не читается: {error.strerror or error}") from None
+        if not initialised:
             self._execute([self._program, "init", "--quiet", str(self._root)])
         return True
 
@@ -283,11 +386,8 @@ def tracked(tools: Iterable[Tool], history: History) -> list[Tool]:
 
 def _with_history(tool: Tool, history: History) -> Callable[..., str]:
     def run(**arguments: object) -> str:
-        # Иначе правка владельца попала бы в коммит агента, и отмена откатила бы её.
-        history.commit_manual_edits()
-        result = tool.run(**arguments)
-        history.record(tool.name)
-        return result
+        with history.change(tool.name):
+            return tool.run(**arguments)
 
     return run
 

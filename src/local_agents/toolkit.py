@@ -56,6 +56,10 @@ class Toolbox:
         """Имена tools реестра, по порядку."""
         return list(self._tools)
 
+    def tools(self) -> list[Tool]:
+        """Tools реестра, по порядку."""
+        return list(self._tools.values())
+
     def call(self, name: str, arguments: str | Mapping[str, Any] | None) -> ToolResult:
         tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
@@ -64,12 +68,19 @@ class Toolbox:
                 f"Unknown tool {_show(name)}. Available tools: {available}.", is_error=True
             )
         try:
-            return ToolResult(tool.run(**_bind(tool, parse_arguments(arguments))), is_error=False)
+            text = tool.run(**_bind(tool, parse_arguments(arguments)))
+            return ToolResult(_sendable(text), is_error=False)
         except ToolError as error:
-            return ToolResult(str(error), is_error=True)
+            return ToolResult(_sendable(str(error)), is_error=True)
         except Exception as error:
             # Сбой внутри tool не должен ронять цикл агента: модель получает его текстом.
-            return ToolResult(f"{name} failed: {type(error).__name__}: {error}", is_error=True)
+            failure = f"{name} failed: {type(error).__name__}: {error}"
+            return ToolResult(_sendable(failure), is_error=True)
+
+
+def _sendable(text: str) -> str:
+    """Текст, который можно отправить модели: имя файла не в UTF-8 даёт символы вне Юникода."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def parse_arguments(arguments: str | Mapping[str, Any] | None) -> dict[str, Any]:

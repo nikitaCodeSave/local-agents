@@ -194,3 +194,18 @@ def test_interrupted_answer_tells_what_stays_in_the_base(tmp_path: Path) -> None
     model = ScriptedModel(KeyboardInterrupt())
 
     assert "undo" in chat_output(tmp_path, model, "вопрос")
+
+
+def test_empty_reply_after_executed_calls_does_not_ask_to_repeat_the_question(
+    tmp_path: Path,
+) -> None:
+    """Модель выполнила действие и промолчала: повтор вопроса сделал бы действие второй раз."""
+    model = ScriptedModel(
+        [ToolCall("call-1", "create_contact", '{"name": "Орлова Вера"}'), Finish("tool_calls")],
+        [Finish("stop")],
+    )
+
+    output = chat_output(tmp_path, model, "заведи контакт Орлова Вера")
+
+    assert "Повторите" not in output
+    assert "выполнен" in output
