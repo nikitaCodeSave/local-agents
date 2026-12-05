@@ -123,3 +123,74 @@ def test_tool_line_without_its_argument_is_still_one_line(tmp_path: Path, name: 
 
     assert len([line for line in lines if line.startswith("· ")]) == 1
     assert "«»" not in "".join(lines)
+
+
+# --- найдено ревью -----------------------------------------------------------------------------
+
+
+def call_part(index: Any, call_id: str | None, name: str | None, arguments: str) -> Any:
+    function = SimpleNamespace(name=name, arguments=arguments)
+    return SimpleNamespace(index=index, id=call_id, function=function)
+
+
+@pytest.mark.parametrize("index", [None, 0], ids=["no_index", "same_index"])
+def test_two_calls_that_the_server_does_not_number_stay_two_calls(index: int | None) -> None:
+    """Сервер не нумерует вызовы или даёт им один номер: вызовы различаются по id."""
+    events = model_events(
+        SimpleNamespace(content=None, tool_calls=[call_part(index, "a", "read", '{"path":')]),
+        SimpleNamespace(content=None, tool_calls=[call_part(index, None, None, '"A.md"}')]),
+        SimpleNamespace(
+            content=None, tool_calls=[call_part(index, "b", "grep", '{"pattern":"x"}')]
+        ),
+    )
+
+    assert events == [
+        ToolCall("a", "read", '{"path":"A.md"}'),
+        ToolCall("b", "grep", '{"pattern":"x"}'),
+        Finish("tool_calls"),
+    ]
+
+
+def test_empty_reply_is_reported_to_the_owner_and_is_not_stored_empty(tmp_path: Path) -> None:
+    """Модель ничего не ответила: владелец узнаёт об этом, а пустое сообщение серверу не уходит."""
+    model = ScriptedModel([Finish("stop")], [TextDelta("Никто."), Finish("stop")])
+
+    output = chat_output(tmp_path, model, "первый вопрос", "второй вопрос")
+
+    assert "ничего не ответила" in output
+    said = [m["content"] for m in model.requests[1] if m["role"] == "assistant"]
+    assert len(said) == 1
+    assert said[0].strip() != ""
+
+
+def test_cut_off_call_without_text_does_not_leave_two_owner_messages_in_a_row() -> None:
+    echo = Tool("echo", "Echo.", {"type": "object", "properties": {}}, lambda: "ok")
+    model = ScriptedModel(
+        [ToolCall("call-1", "echo", '{"x": '), Finish("length")],
+        [TextDelta("Готово."), Finish("stop")],
+    )
+
+    Agent(model, Toolbox([echo]), system="s").ask("вопрос")
+
+    roles = [m["role"] for m in model.requests[1]]
+    assert roles == ["system", "user", "assistant", "user"]
+    assert all(str(m["content"]).strip() for m in model.requests[1])
+
+
+def test_base_in_home_of_unknown_user_is_a_settings_error(tmp_path: Path) -> None:
+    from local_agents.settings import SettingsError, load_settings
+
+    file = tmp_path / "config.toml"
+    file.write_text('base = "~no-such-user-for-local-agents/contacts"\n', encoding="utf-8")
+
+    with pytest.raises(SettingsError) as failure:
+        load_settings(file)
+
+    assert str(file) in str(failure.value)
+
+
+def test_interrupted_answer_tells_what_stays_in_the_base(tmp_path: Path) -> None:
+    """Прерванный ответ: владельцу сказано, что уже сделанное остаётся и как это отменить."""
+    model = ScriptedModel(KeyboardInterrupt())
+
+    assert "undo" in chat_output(tmp_path, model, "вопрос")

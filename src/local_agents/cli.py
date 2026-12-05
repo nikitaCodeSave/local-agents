@@ -9,19 +9,24 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
-from pathlib import Path
 from typing import NoReturn
 
 from local_agents.chat import run_chat
 from local_agents.history import History, HistoryError
 from local_agents.importer import ImportFailure, import_vcards
 from local_agents.openai_model import OpenAIModel
-from local_agents.settings import SAMPLE, Settings, SettingsError, load_settings, settings_path
+from local_agents.settings import (
+    SETTINGS_SAMPLE,
+    Settings,
+    SettingsError,
+    load_settings,
+    settings_path,
+)
 
 _PROGRAM = "contacts"
-_WRONG_CALL = 2
-_FAILURE = 1
+# Коды завершения: команда не начата (неверный вызов или настройки) и команда не удалась.
+_NOT_STARTED = 2
+_FAILED = 1
 _PROMPT = "> "
 
 
@@ -31,26 +36,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         arguments = _parser().parse_args(argv)
     except SystemExit as stop:
         # Так argparse кончает работу после справки (код 0) и после неверного вызова.
-        return stop.code if isinstance(stop.code, int) else _WRONG_CALL
+        return stop.code if isinstance(stop.code, int) else _NOT_STARTED
     try:
-        settings = _settings(arguments.base)
+        settings = load_settings()
+        if arguments.base is not None:
+            # Каталог Базы из командной строки важнее каталога из файла настроек.
+            settings = settings.with_base(arguments.base)
     except SettingsError as failure:
-        _warn(str(failure))
-        return _WRONG_CALL
+        _warn(f"{failure} Команда не выполнена.")
+        return _NOT_STARTED
     return _COMMANDS[arguments.command](arguments, settings)
-
-
-def _settings(base: str | None) -> Settings:
-    """Настройки владельца; каталог Базы из командной строки важнее каталога из файла."""
-    settings = load_settings()
-    if base is None:
-        return settings
-    try:
-        return replace(settings, base=Path(base).expanduser())
-    except RuntimeError:
-        raise SettingsError(
-            f"Каталог Базы {base} не найден: такого пользователя нет. Команда не выполнена."
-        ) from None
 
 
 # --- команды --------------------------------------------------------------------------------
@@ -59,10 +54,10 @@ def _settings(base: str | None) -> Settings:
 def _chat(_: argparse.Namespace, settings: Settings) -> int:
     if not settings.model:
         _warn(
-            f"в настройках не задана модель. Запишите ключ model в файл {settings_path()}. "
-            f"Образец файла:\n{SAMPLE}"
+            f"В настройках не задана модель, чат не запущен. Запишите ключ model в файл "
+            f"{settings_path()}. Образец файла:\n{SETTINGS_SAMPLE}"
         )
-        return _WRONG_CALL
+        return _NOT_STARTED
     print("Спрашивайте. Выход — Ctrl+D.")
     run_chat(settings, OpenAIModel(settings), read_line=_read_line, write=_write)
     return 0
@@ -74,7 +69,7 @@ def _import(arguments: argparse.Namespace, settings: Settings) -> int:
         report = import_vcards(arguments.files, settings.base, history=history)
     except ImportFailure as failure:
         _warn(str(failure))
-        return _FAILURE
+        return _FAILED
     print(report.summary())
     return 0
 
@@ -84,7 +79,7 @@ def _undo(_: argparse.Namespace, settings: Settings) -> int:
         undone = History(settings.base, warn=_warn).undo()
     except HistoryError as failure:
         _warn(str(failure))
-        return _FAILURE
+        return _FAILED
     print(f"Отменено: {undone}")
     return 0
 
@@ -99,10 +94,10 @@ class _Parser(argparse.ArgumentParser):
     """Разбор аргументов, который о неверном вызове говорит по-русски."""
 
     def error(self, message: str) -> NoReturn:
-        _warn(f"команда вызвана неверно ({message}).")
+        _warn(f"Команда вызвана неверно ({message}).")
         print(self.format_usage().replace("usage:", "Вызов:", 1), end="", file=sys.stderr)
         print(f"Справка: {self.prog} --help", file=sys.stderr)
-        raise SystemExit(_WRONG_CALL)
+        raise SystemExit(_NOT_STARTED)
 
 
 def _parser() -> argparse.ArgumentParser:

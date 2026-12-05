@@ -25,7 +25,7 @@ _TOOL_ACTIONS = {
     "glob": ("смотрю файлы", "pattern"),
     "edit": ("правлю", "path"),
     "create_contact": ("завожу Контакт", "name"),
-    "add_journal_entry": ("добавляю запись в", "path"),
+    "add_journal_entry": ("добавляю Запись журнала в", "path"),
     "delete_contact": ("удаляю", "path"),
 }
 
@@ -47,7 +47,8 @@ def run_chat(
     agent = Agent(
         model,
         Toolbox(tracked(tools, history)),
-        system=system_instructions(today()),
+        # Функция, а не текст: чат, который идёт через полночь, получает новую дату.
+        system=lambda: system_instructions(today()),
         context_window=settings.context_window,
         on_text=screen.text,
         on_tool=screen.tool,
@@ -62,7 +63,10 @@ def run_chat(
         except ModelError as failure:
             screen.line(str(failure))
         except KeyboardInterrupt:
-            screen.line("Ответ прерван.")
+            screen.line(
+                "Ответ прерван. Изменения, которые агент успел сделать, остались в Базе; "
+                "последнее из них отменяет команда contacts undo."
+            )
         screen.end_line()
 
 

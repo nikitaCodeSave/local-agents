@@ -52,6 +52,10 @@ class Toolbox:
             for tool in self._tools.values()
         ]
 
+    def names(self) -> list[str]:
+        """Имена tools реестра, по порядку."""
+        return list(self._tools)
+
     def call(self, name: str, arguments: str | Mapping[str, Any] | None) -> ToolResult:
         tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
@@ -60,7 +64,7 @@ class Toolbox:
                 f"Unknown tool {_show(name)}. Available tools: {available}.", is_error=True
             )
         try:
-            return ToolResult(tool.run(**_bind(tool, _parse(arguments))), is_error=False)
+            return ToolResult(tool.run(**_bind(tool, parse_arguments(arguments))), is_error=False)
         except ToolError as error:
             return ToolResult(str(error), is_error=True)
         except Exception as error:
@@ -68,7 +72,8 @@ class Toolbox:
             return ToolResult(f"{name} failed: {type(error).__name__}: {error}", is_error=True)
 
 
-def _parse(arguments: str | Mapping[str, Any] | None) -> dict[str, Any]:
+def parse_arguments(arguments: str | Mapping[str, Any] | None) -> dict[str, Any]:
+    """Аргументы вызова словарём; `ToolError`, если модель прислала не JSON-объект."""
     value: Any = arguments
     # Два прохода: локальные модели иногда кодируют аргументы в JSON дважды.
     for _ in range(2):

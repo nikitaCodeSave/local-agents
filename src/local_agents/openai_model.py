@@ -38,7 +38,7 @@ class OpenAIModel:
         }
         if tools:
             request["tools"] = tools
-        calls: dict[int, _CallParts] = {}
+        calls = _Calls()
         reason: str | None = None
         visible = _VisibleText()
         try:
@@ -51,7 +51,7 @@ class OpenAIModel:
                 if text:
                     yield TextDelta(text)
                 for part in getattr(delta, "tool_calls", None) or []:
-                    calls.setdefault(getattr(part, "index", None) or 0, _CallParts()).add(part)
+                    calls.add(part)
                 reason = getattr(choices[0], "finish_reason", None) or reason
         except Exception as error:
             # Граница с чужим сервером: сеть, отказ сервера, неверное имя модели — всё, что
@@ -64,19 +64,40 @@ class OpenAIModel:
         rest = visible.rest()
         if rest:
             yield TextDelta(rest)
-        for index in sorted(calls):
-            yield ToolCall(
-                calls[index].id or self._new_id(), calls[index].name, calls[index].arguments
-            )
+        finished = calls.in_order()
+        for call in finished:
+            yield ToolCall(call.id or self._new_id(), call.name, call.arguments)
         if reason == "length":
             yield Finish("length")
         else:
-            yield Finish("tool_calls" if calls else "stop")
+            yield Finish("tool_calls" if finished else "stop")
 
     def _new_id(self) -> str:
         """Id для вызова, которому сервер его не дал: без id результат не привязать к вызову."""
         self._calls_without_id += 1
         return f"call_{self._calls_without_id}"
+
+
+class _Calls:
+    """Вызовы tools одного ответа, которые приходят вперемешку и по частям."""
+
+    def __init__(self) -> None:
+        self._by_number: dict[int, _CallParts] = {}
+        self._current = 0
+
+    def add(self, part: Any) -> None:
+        number = getattr(part, "index", None)
+        number = self._current if number is None else number
+        known = self._by_number.get(number)
+        new_id = getattr(part, "id", None)
+        if known is not None and known.id and new_id and new_id != known.id:
+            # Сервер не нумерует вызовы или даёт им один номер: новый id — новый вызов.
+            number = max(self._by_number) + 1
+        self._current = number
+        self._by_number.setdefault(number, _CallParts()).add(part)
+
+    def in_order(self) -> list[_CallParts]:
+        return [self._by_number[number] for number in sorted(self._by_number)]
 
 
 @dataclass
