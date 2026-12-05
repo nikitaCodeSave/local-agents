@@ -3,6 +3,9 @@
 Работают только внутри корневого каталога, который получают параметром, и ничего не знают
 о том, что в нём лежит. Каждый вызов самодостаточен: читает диск в момент вызова и не помнит
 прежних вызовов. Тексты для модели — на английском: кириллица стоит больше токенов.
+
+`Root`, `format_warning`, `write_atomic` и `create_atomic` — то, на чём слой поверх строит свои
+tools с теми же границами и той же защитой данных.
 """
 
 from __future__ import annotations
@@ -10,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import secrets
 import stat
 import tempfile
 import unicodedata
@@ -30,7 +34,7 @@ def file_tools(
     max_result_chars: int = 12_000,
     check: FormatCheck | None = None,
 ) -> list[Tool]:
-    files = _Files(Path(os.path.realpath(root)), max_result_chars, check)
+    files = _Files(Root(root), max_result_chars, check)
     return [
         Tool("read", _READ_DESCRIPTION, _READ_PARAMETERS, files.read),
         Tool("grep", _GREP_DESCRIPTION, _GREP_PARAMETERS, files.grep),
@@ -39,8 +43,74 @@ def file_tools(
     ]
 
 
+class Root:
+    """Корневой каталог: пути внутри него и работа с файлами с ошибками, адресованными модели."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.path = Path(os.path.realpath(root))
+
+    def resolve(self, path: str) -> Path:
+        """Путь внутри корня. `..`, абсолютные пути и симлинки наружу отклоняются."""
+        resolved = Path(os.path.realpath(self.path / path))
+        if not self.contains(resolved):
+            raise ToolError(
+                f"Path {path!r} is outside the base directory. Use a path relative to the "
+                "base directory, for example 'notes/file.md'."
+            )
+        return resolved
+
+    def contains(self, real_path: Path) -> bool:
+        return real_path == self.path or self.path in real_path.parents
+
+    def relative(self, path: Path) -> str:
+        return path.relative_to(self.path).as_posix() if path != self.path else "."
+
+    def read_text(self, target: Path) -> str:
+        rel = self.relative(target)
+        try:
+            return target.read_bytes().decode("utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            raise ToolError(
+                f"File {rel!r} does not exist. Use glob to find files by name."
+            ) from None
+        except UnicodeDecodeError:
+            raise ToolError(f"{rel!r} is not a UTF-8 text file and cannot be read.") from None
+        except OSError as error:
+            raise ToolError(f"{rel!r} cannot be read: {error.strerror or error}.") from None
+
+    def write_text(self, target: Path, text: str) -> None:
+        """Атомарно заменяет текст существующего файла."""
+        rel = self.relative(target)
+        # Файл, помеченный только для чтения, не меняем, хотя переименование это позволяет.
+        if not os.access(target, os.W_OK):
+            raise ToolError(f"{rel} is read-only and cannot be changed.")
+        try:
+            write_atomic(target, text)
+        except OSError as error:
+            raise ToolError(f"{rel} cannot be changed: {error.strerror or error}.") from None
+
+
+def format_warning(
+    check: FormatCheck | None, rel: str, old_text: str, new_text: str, *, refusal: str
+) -> str:
+    """Решение проверки формата об изменении файла.
+
+    Пустая строка — формат цел. Предупреждение для результата tool — формат был сломан и до
+    изменения. `ToolError`, начатая с `refusal`, — формат ломает само изменение.
+    """
+    if check is None:
+        return ""
+    problems = list(check(rel, new_text))
+    if not problems:
+        return ""
+    listed = "".join(f"\n- {problem}" for problem in problems)
+    if not check(rel, old_text):
+        raise ToolError(f"{refusal} because it would break the format of {rel}:{listed}")
+    return f"\nWarning: the format of {rel} has problems:{listed}"
+
+
 class _Files:
-    def __init__(self, root: Path, max_chars: int, check: FormatCheck | None) -> None:
+    def __init__(self, root: Root, max_chars: int, check: FormatCheck | None) -> None:
         self.root = root
         self.max_chars = max_chars
         self.check = check
@@ -48,14 +118,14 @@ class _Files:
     # --- tools -------------------------------------------------------------------------
 
     def read(self, path: str, offset: int = 1, limit: int | None = None) -> str:
-        target = self._resolve(path)
-        rel = self._rel(target)
+        target = self.root.resolve(path)
+        rel = self.root.relative(target)
         if target.is_dir():
             raise ToolError(
                 f"{path!r} is a folder, not a file. To list its files call glob with "
                 f"pattern '*' and path {rel!r}."
             )
-        lines = _split_lines(self._read_text(target))
+        lines = _split_lines(self.root.read_text(target))
         total = len(lines)
         first = max(offset, 1)
         if total == 0 and first == 1:
@@ -107,12 +177,12 @@ class _Files:
         glob: str | None = None,
         ignore_case: bool = True,
     ) -> str:
-        start = self._resolve(path)
+        start = self.root.resolve(path)
         if not start.exists():
             raise ToolError(f"{path!r} does not exist. Use glob to see which files exist.")
         files = list(self._walk(start))
         if glob:
-            accepts = _glob_matcher(glob, start if start.is_dir() else start.parent, self.root)
+            accepts = _glob_matcher(glob, start if start.is_dir() else start.parent, self.root.path)
             files = [file for file in files if accepts(file)]
 
         # Шаблон ищется и как выражение, и как обычный текст: «7 (916)» — валидное
@@ -137,7 +207,7 @@ class _Files:
         )
 
     def glob(self, pattern: str, path: str = ".") -> str:
-        start = self._resolve(path)
+        start = self.root.resolve(path)
         if not start.is_dir():
             raise ToolError(
                 f"{path!r} is not a folder. Leave path out to search the whole base directory."
@@ -146,11 +216,11 @@ class _Files:
         named = pattern.strip().rstrip("/")
         if named and not set(named) & set("*?["):
             folder = Path(os.path.realpath(start / named))
-            if folder.is_dir() and self._inside(folder):
+            if folder.is_dir() and self.root.contains(folder):
                 start, pattern = folder, "**"
 
-        accepts = _glob_matcher(pattern, start, self.root)
-        found = [self._rel(file) for file in self._walk(start) if accepts(file)]
+        accepts = _glob_matcher(pattern, start, self.root.path)
+        found = [self.root.relative(file) for file in self._walk(start) if accepts(file)]
         if not found:
             return f"No files match {pattern!r}."
         found.sort(key=_alphabetical)
@@ -159,7 +229,7 @@ class _Files:
         )
 
     def edit(self, path: str, old_string: str, new_string: str) -> str:
-        target = self._resolve(path)
+        target = self.root.resolve(path)
         if target.is_dir():
             raise ToolError(f"{path!r} is a folder, not a file.")
         if not target.exists():
@@ -175,8 +245,8 @@ class _Files:
         if old_string == new_string:
             raise ToolError("old_string and new_string are the same, so nothing would change.")
 
-        rel = self._rel(target)
-        text = self._read_text(target)
+        rel = self.root.relative(target)
+        text = self.root.read_text(target)
         if old_string not in text:
             # Фрагмент из результата поиска может отличаться от файла формой Юникода.
             for normalize in (_nfc, _nfd):
@@ -196,60 +266,21 @@ class _Files:
             )
         new_text = text.replace(old_string, new_string, 1)
 
-        warning = ""
-        if self.check is not None:
-            problems = list(self.check(rel, new_text))
-            if problems:
-                listed = "".join(f"\n- {problem}" for problem in problems)
-                if not self.check(rel, text):
-                    raise ToolError(
-                        f"The edit was not applied because it would break the format of "
-                        f"{rel}:{listed}\nThe file is unchanged. Fix new_string and try again."
-                    )
-                warning = f"\nWarning: the format of {rel} has problems:{listed}"
-
-        # Файл, помеченный только для чтения, не меняем, хотя переименование это позволяет.
-        if not os.access(target, os.W_OK):
-            raise ToolError(f"{rel} is read-only and cannot be changed.")
         try:
-            _write_atomic(target, new_text)
-        except OSError as error:
-            raise ToolError(f"{rel} cannot be changed: {error.strerror or error}.") from None
+            warning = format_warning(
+                self.check, rel, text, new_text, refusal="The edit was not applied"
+            )
+        except ToolError as error:
+            raise ToolError(
+                f"{error}\nThe file is unchanged. Fix new_string and try again."
+            ) from None
+        self.root.write_text(target, new_text)
         return (
             f"Edited {rel}: replaced {_count_lines(old_string)} line(s) with "
             f"{_count_lines(new_string)} line(s).{warning}"
         )
 
     # --- общее -------------------------------------------------------------------------
-
-    def _resolve(self, path: str) -> Path:
-        """Путь внутри корня. `..`, абсолютные пути и симлинки наружу отклоняются."""
-        resolved = Path(os.path.realpath(self.root / path))
-        if not self._inside(resolved):
-            raise ToolError(
-                f"Path {path!r} is outside the base directory. Use a path relative to the "
-                "base directory, for example 'notes/file.md'."
-            )
-        return resolved
-
-    def _inside(self, real_path: Path) -> bool:
-        return real_path == self.root or self.root in real_path.parents
-
-    def _rel(self, path: Path) -> str:
-        return path.relative_to(self.root).as_posix() if path != self.root else "."
-
-    def _read_text(self, target: Path) -> str:
-        rel = self._rel(target)
-        try:
-            return target.read_bytes().decode("utf-8")
-        except (FileNotFoundError, NotADirectoryError):
-            raise ToolError(
-                f"File {rel!r} does not exist. Use glob to find files by name."
-            ) from None
-        except UnicodeDecodeError:
-            raise ToolError(f"{rel!r} is not a UTF-8 text file and cannot be read.") from None
-        except OSError as error:
-            raise ToolError(f"{rel!r} cannot be read: {error.strerror or error}.") from None
 
     def _walk(self, start: Path) -> Iterator[Path]:
         """Файлы под `start`. Имена с точки пропускаются, в том числе за симлинком."""
@@ -268,8 +299,8 @@ class _Files:
 
     def _searchable(self, real_path: Path) -> bool:
         """Цель симлинка лежит внутри корня и не в скрытом каталоге."""
-        return self._inside(real_path) and not any(
-            part.startswith(".") for part in real_path.relative_to(self.root).parts
+        return self.root.contains(real_path) and not any(
+            part.startswith(".") for part in real_path.relative_to(self.root.path).parts
         )
 
     def _search(self, files: Sequence[Path], regexes: Sequence[re.Pattern[str]]) -> list[str]:
@@ -279,7 +310,7 @@ class _Files:
                 text = file.read_bytes().decode("utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
-            rel = self._rel(file)
+            rel = self.root.relative(file)
             for number, line in enumerate(_split_lines(text), start=1):
                 shown = line.rstrip("\r\n")
                 if any(regex.search(_nfc(shown)) for regex in regexes):
@@ -401,7 +432,7 @@ def _glob_to_regex(pattern: str) -> str:
     return "".join(out)
 
 
-def _write_atomic(target: Path, text: str) -> None:
+def write_atomic(target: Path, text: str) -> None:
     """Запись через временный файл и переименование: файл либо прежний, либо новый целиком."""
     mode = stat.S_IMODE(target.stat().st_mode)
     handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
@@ -416,6 +447,26 @@ def _write_atomic(target: Path, text: str) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
         raise
+
+
+def create_atomic(target: Path, text: str) -> None:
+    """Создаёт новый файл целиком и не заменяет существующий: тогда `FileExistsError`.
+
+    Текст пишется во временный файл, который затем получает имя `target` жёсткой ссылкой:
+    ссылка, в отличие от переименования, не ложится поверх существующего файла.
+    """
+    temporary = target.with_name(f".{target.name}.{secrets.token_hex(4)}")
+    # Права — как у обычного нового файла: 0o666 за вычетом umask.
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(text.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
 
 
 # --- описания для модели -------------------------------------------------------------------
