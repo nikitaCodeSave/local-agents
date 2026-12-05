@@ -26,3 +26,21 @@ uv run pyright                                         # typecheck
   моделью, браузерный end-to-end)
 - **Never:** force-push · `git reset --hard` — продублировано в `.claude/settings.json`
 - Доступ к файлам и секретам этой машины не ограничен — решение владельца.
+
+## Agent skills
+
+### Issue tracker
+
+Задачи и спеки — GitHub Issues этого репозитория, через `gh`.
+См. `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Пять канонических ролей, метка = имя роли (`needs-triage`,
+`needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`).
+См. `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` и `docs/adr/` в корне, создаются
+при первом термине или решении. См. `docs/agents/domain.md`.
