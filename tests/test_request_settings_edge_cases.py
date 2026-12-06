@@ -10,6 +10,7 @@ import pytest
 
 import local_agents.live_check as live_check
 from local_agents.agent import ModelEvent, system_instructions
+from local_agents.base import open_base
 from local_agents.chat import check_chat_window, run_chat
 from local_agents.cli import main
 from local_agents.contacts import contact_tools
@@ -41,40 +42,50 @@ def refusal(settings: Settings, system: str, tools: list[dict[str, Any]]) -> str
     return str(caught.value)
 
 
+def window_named_in(text: str) -> int:
+    """Размер окна, которого по словам отказа хватит чату."""
+    named = re.search(r"не меньше (\d+)", text)
+    assert named is not None, text
+    return int(named.group(1))
+
+
+def assert_smallest_window(
+    window: int, output: int, result: int, system: str, tools: list[dict[str, Any]]
+) -> None:
+    """С этим окном и этими потолками запрос помещается, а с окном на токен меньше — нет."""
+    check_window(
+        Settings(context_window=window, max_output_tokens=output, max_result_tokens=result),
+        system,
+        tools,
+    )
+    one_less = Settings(
+        context_window=window - 1, max_output_tokens=output, max_result_tokens=result
+    )
+    # Отказ окну на токен меньше называет то же окно: достаточное — следующее же.
+    assert window_named_in(refusal(one_less, system, tools)) == window
+
+
 @pytest.mark.parametrize(
     "options",
     [
-        {"context_window": 1024},
-        {"context_window": 4096},
-        {"max_output_tokens": 32000},
-        {"max_result_tokens": 30000},
+        {"max_output_tokens": 32000, "max_result_tokens": 9000},
+        {"max_output_tokens": 5000, "max_result_tokens": 30000},
         {"context_window": 10000, "max_output_tokens": 3000, "max_result_tokens": 3500},
+        {"context_window": 2000, "max_output_tokens": 1900, "max_result_tokens": 1},
     ],
 )
-def test_refusal_names_the_smallest_window_that_is_enough(
+def test_refusal_names_the_smallest_window_that_is_enough_for_the_limits_given(
     tmp_path: Path, options: dict[str, Any]
 ) -> None:
-    """Владелец получает число, с которым чат запустится, а не только отказ."""
+    """Оба потолка заданы владельцем: названное окно — наименьшее при этих потолках."""
     settings = Settings(**options)
     system = "я" * 3000
     tools = Toolbox(contact_tools(tmp_path)).schemas()
 
-    named = re.search(r"не меньше (\d+)", refusal(settings, system, tools))
+    enough = window_named_in(refusal(settings, system, tools))
 
-    assert named is not None
-    enough = int(named.group(1))
     output, result = settings.max_output_tokens, settings.max_result_tokens
-    check_window(
-        Settings(context_window=enough, max_output_tokens=output, max_result_tokens=result),
-        system,
-        tools,
-    )
-    with pytest.raises(SettingsError):
-        check_window(
-            Settings(context_window=enough - 1, max_output_tokens=output, max_result_tokens=result),
-            system,
-            tools,
-        )
+    assert_smallest_window(enough, output, result, system, tools)
 
 
 def test_refused_chat_leaves_no_base_and_reads_nothing(tmp_path: Path) -> None:
@@ -203,18 +214,69 @@ def test_window_named_in_the_refusal_is_exact_where_division_by_chars_per_token_
     small = Settings(context_window=2, max_output_tokens=output, max_result_tokens=result)
     system = "я" * (needed - len("[]") - small.max_result_chars)
 
-    named = re.search(r"не меньше (\d+)", refusal(small, system, []))
+    enough = window_named_in(refusal(small, system, []))
 
-    assert named is not None
-    enough = int(named.group(1))
-    check_window(
-        Settings(context_window=enough, max_output_tokens=output, max_result_tokens=result),
-        system,
-        [],
-    )
+    assert_smallest_window(enough, output, result, system, [])
+
+
+@pytest.mark.parametrize("window", [1024, 2048, 4096, 5000])
+def test_window_named_for_limits_left_out_is_enough_with_the_limits_of_that_window(
+    project: Path, tmp_path: Path, window: int
+) -> None:
+    """Потолки без ключей растут вместе с окном: названного окна должно хватить с первого раза."""
+    system = system_instructions(date(2026, 12, 6))
+    tools = Toolbox(contact_tools(tmp_path)).schemas()
+    configure(project, f"context_window = {window}\n")
+
+    enough = window_named_in(refusal(load_settings(), system, tools))
+
+    configure(project, f"context_window = {enough}\n")
+    check_window(load_settings(), system, tools)
+    configure(project, f"context_window = {enough - 1}\n")
+    # Отказ окну на токен меньше называет то же окно: достаточное — следующее же.
+    assert window_named_in(refusal(load_settings(), system, tools)) == enough
+
+
+def test_window_named_with_one_limit_given_keeps_that_limit_and_grows_the_other(
+    project: Path, tmp_path: Path
+) -> None:
+    system = system_instructions(date(2026, 12, 6))
+    tools = Toolbox(contact_tools(tmp_path)).schemas()
+    keys = "max_output_tokens = 3000\n"
+    configure(project, "context_window = 4096\n" + keys)
+
+    text = refusal(load_settings(), system, tools)
+
+    # Заданный потолок назван в отказе: уменьшить можно его, а не тот, что выведен из окна.
+    assert "max_output_tokens = 3000" in text
+    assert "max_result_tokens" not in text
+    enough = window_named_in(text)
+    configure(project, f"context_window = {enough}\n" + keys)
+    check_window(load_settings(), system, tools)
+    configure(project, f"context_window = {enough - 1}\n" + keys)
     with pytest.raises(SettingsError):
-        check_window(
-            Settings(context_window=enough - 1, max_output_tokens=output, max_result_tokens=result),
-            system,
-            [],
-        )
+        check_window(load_settings(), system, tools)
+
+
+def test_refusal_with_limits_left_out_does_not_advise_to_lower_them(project: Path) -> None:
+    configure(project, TOO_SMALL)
+
+    text = refusal(load_settings(), "я" * 3000, [])
+
+    assert "max_output_tokens" not in text
+    assert "max_result_tokens" not in text
+
+
+def test_tools_checked_for_the_window_are_the_tools_the_agent_gets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверка окна считает те же схемы, что уходят модели в запросе чата."""
+    settings = Settings(model="test-model", base=tmp_path / "base")
+    checked: list[list[dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "local_agents.chat.check_window", lambda _, __, tools: checked.append(tools)
+    )
+
+    check_chat_window(settings)
+
+    assert checked == [open_base(settings, warn=lambda _: None).schemas()]

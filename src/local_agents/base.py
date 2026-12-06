@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import date
+from typing import Any
 
 from local_agents.contacts import contact_tools
 from local_agents.history import History, tracked
 from local_agents.settings import Settings
-from local_agents.toolkit import Toolbox
+from local_agents.toolkit import Tool, Toolbox
 
 
 def open_base(
@@ -25,5 +26,13 @@ def open_base(
     history = History(settings.base, warn=warn)
     # Ручные правки, сделанные до запуска, — отдельно от Изменений агента.
     history.commit_manual_edits()
-    tools = contact_tools(settings.base, max_result_chars=settings.max_result_chars, today=today)
-    return Toolbox(tracked(tools, history))
+    return Toolbox(tracked(_tools(settings, today), history))
+
+
+def tool_schemas(settings: Settings) -> list[dict[str, Any]]:
+    """Схемы tools, которые получит агент; Базу не открывает и не создаёт."""
+    return Toolbox(_tools(settings, date.today)).schemas()
+
+
+def _tools(settings: Settings, today: Callable[[], date]) -> list[Tool]:
+    return contact_tools(settings.base, max_result_chars=settings.max_result_chars, today=today)

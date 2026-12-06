@@ -17,7 +17,7 @@ from datetime import date
 from typing import Any, Protocol
 
 from local_agents.contacts import BASE_INSTRUCTIONS
-from local_agents.settings import DEFAULT_CONTEXT_WINDOW, limit_from_window, token_chars
+from local_agents.settings import DEFAULT_CONTEXT_WINDOW, limit_from_window, request_chars
 from local_agents.toolkit import Toolbox, ToolError, parse_arguments
 
 # Третий подряд одинаковый вызов не выполняется, пятый останавливает ответ.
@@ -129,7 +129,7 @@ class Agent:
         # Сколько символов запроса помещается в окно, если оставить место на ответ модели.
         if max_output_tokens is None:
             max_output_tokens = limit_from_window(context_window)
-        self._budget = token_chars(context_window - max_output_tokens)
+        self._budget = request_chars(context_window, max_output_tokens)
         # Сколько прошлых вопросов помнить; `None` — сколько помещается.
         self._memory_questions = memory_questions
         # Переписка по вопросам: каждый список начинается с вопроса владельца.
@@ -138,7 +138,7 @@ class Agent:
     def ask(self, question: str) -> str:
         """Отвечает на вопрос владельца; возвращает текст последнего ответа модели."""
         if self._memory_questions is not None:
-            # Прошлые вопросы сверх памяти уходят из Переписки насовсем, вместе с ответами.
+            # Прошлые вопросы сверх заданного числа уходят из Переписки насовсем, с ответами.
             del self._turns[: max(0, len(self._turns) - self._memory_questions)]
         turn: list[dict[str, Any]] = [{"role": "user", "content": question}]
         self._turns.append(turn)

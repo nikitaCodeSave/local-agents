@@ -1,8 +1,9 @@
 """Терминальный чат владельца с агентом.
 
 Ответ модели выводится по мере прихода, на каждый вызов tool — одна строка, ошибки tools
-владельцу не показываются (issue #9). Переписка живёт, пока идёт чат: память агента — это База.
-Сколько Переписки помнит модель, задают Настройки (issue #25).
+владельцу не показываются (issue #9). Переписка живёт, пока идёт чат: что агент знает о людях,
+записано в Базе. Сколько Переписки модель видит в запросе — Память чата — задают Настройки
+(issue #25).
 """
 
 from __future__ import annotations
@@ -12,10 +13,8 @@ from datetime import date
 from typing import Any
 
 from local_agents.agent import Agent, Model, ModelError, system_instructions
-from local_agents.base import open_base
-from local_agents.contacts import contact_tools
+from local_agents.base import open_base, tool_schemas
 from local_agents.settings import Settings, check_window
-from local_agents.toolkit import Toolbox
 
 TOOL_LINE_PREFIX = "· "
 
@@ -75,8 +74,7 @@ def check_chat_window(settings: Settings, *, today: Callable[[], date] = date.to
     `SettingsError` — в запрос не помещаются инструкции чата, схемы tools Базы и один результат
     tool. Базу проверка не открывает и не создаёт.
     """
-    schemas = Toolbox(contact_tools(settings.base)).schemas()
-    check_window(settings, system_instructions(today()), schemas)
+    check_window(settings, system_instructions(today()), tool_schemas(settings))
 
 
 def chat_agent(
@@ -88,7 +86,7 @@ def chat_agent(
     on_text: Callable[[str], None] | None = None,
     on_tool: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> Agent:
-    """Агент чата на Настройках владельца: tools Базы, инструкции, окно и память.
+    """Агент чата на Настройках владельца: tools Базы, инструкции и Память чата.
 
     Тот же агент работает в проверке на модели. `on_notice` получает и сообщения цикла,
     и предупреждения Истории.

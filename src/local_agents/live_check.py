@@ -9,7 +9,7 @@
     uv run python -m local_agents.live_check [--model ИМЯ] [--reasoning on|off] [--repeats N]
         [--scenario ИМЯ ...]
 
-Прогоны идут на Настройках владельца: окно, потолки и память — как в его чате.
+Прогоны идут на Настройках владельца: Память чата — та же, что в его чате.
 
 Тексты адресованы владельцу и написаны по-русски.
 """
@@ -739,11 +739,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         add_help=False,
     )
     add_help(parser)
-    parser.add_argument("--model", metavar="ИМЯ", help="имя модели (по умолчанию — из настроек)")
+    parser.add_argument("--model", metavar="ИМЯ", help="имя модели (по умолчанию — из Настроек)")
     parser.add_argument(
         "--reasoning",
         choices=(REASONING_ON, REASONING_OFF),
-        help="рассуждения модели перед ответом (по умолчанию — из настроек)",
+        help="рассуждения модели перед ответом (по умолчанию — из Настроек)",
     )
     parser.add_argument(
         "--repeats",
