@@ -560,7 +560,7 @@ def test_tools_get_the_result_limit_from_the_settings(base: Path) -> None:
     whole = big_contact("Орлова Вера", 60)
     write(base / BIG_FILE, whole)
     limit = make_settings(base, window).max_result_chars
-    assert limit == 1536
+    assert limit == 1177
     # Файл целиком проходит под потолок по умолчанию и не проходит под потолок из настроек.
     assert limit < len(whole) < 12_000
     assert Toolbox(contact_tools(base)).call("read", {"path": BIG_FILE}).text == whole
@@ -579,7 +579,7 @@ def test_tools_get_the_result_limit_from_the_settings(base: Path) -> None:
 
 def test_agent_gets_the_window_from_the_settings(base: Path) -> None:
     window = 4096
-    budget = (window - window // 8) * 3
+    budget = int((window - window // 8) * 2.3)
     whole = big_contact("Орлова Вера", 100)
     write(base / BIG_FILE, whole)
     limit = make_settings(base, window).max_result_chars
