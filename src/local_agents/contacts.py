@@ -326,7 +326,9 @@ class _Contacts:
                 f"{file_name} cannot be created: {error.strerror or error}. "
                 "Try a shorter name without special characters."
             ) from None
-        return f"Created {file_name}."
+        # Телефоны — в том виде, в каком они записаны: модель перескажет их владельцу.
+        stored = ", ".join(number for number, _ in contact.phones)
+        return f"Created {file_name}." + (f" Phones are stored as: {stored}." if stored else "")
 
     def add_entry(self, path: str, text: str, date: str = "") -> str:
         target = self._contact_file(path, add_extension=True)

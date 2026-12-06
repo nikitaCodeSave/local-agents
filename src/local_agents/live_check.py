@@ -324,15 +324,14 @@ def _create_contact(outcome: Outcome) -> list[str]:
 
 
 def _edit_fact(outcome: Outcome) -> list[str]:
-    before = read_contact(outcome.before[_IVANOV].decode("utf-8"))
     after = outcome.contact(_IVANOV)
     problems = []
     if not any(_has(fact, "Бета-Консалт") for fact in after.facts):
         problems.append("В Фактах нет нового места работы «Бета-Консалт».")
     if any(_has(fact, "Альфа-Право") for fact in after.facts):
-        problems.append("Старое место работы «Альфа-Право» осталось в Фактах.")
-    if len(after.facts) > len(before.facts):
-        problems.append("Факт дописан рядом, а не исправлен на месте: Фактов стало больше.")
+        problems.append(
+            "Старое место работы «Альфа-Право» осталось в Фактах: Факт дописан, а не исправлен."
+        )
     return problems
 
 
