@@ -34,6 +34,13 @@ _CUT_OFF = (
     "was complete, so no tool was run. Make the call again and keep the arguments short."
 )
 _EMPTY_REPLY = "[empty reply]"
+# Пустой ответ бывает, когда сервер принял конец ответа модели за рассуждения или когда весь
+# предел длины ушёл на рассуждения: переспрашиваем.
+_EMPTY_RETRIES = 2
+_EMPTY_NUDGE = (
+    "[note] Your last reply was empty. If the task is not finished, make the next tool call "
+    "now; if it is finished, write the answer for the user."
+)
 _NOT_RUN = "[this call was interrupted; it is unknown whether it was completed]"
 _INTERRUPTED = (
     "[the reply was interrupted before it was finished; the tool calls above were already made]"
@@ -85,6 +92,8 @@ def system_instructions(today: date) -> str:
 Правила работы:
 - Сведения о людях бери только из Базы: сначала найди и прочитай, потом отвечай. Если в Базе \
 этого нет — так и скажи, не выдумывай.
+- Телефоны, даты и имена из Базы передавай владельцу ровно так, как они записаны в файле, \
+ничего не исправляя.
 - После изменения коротко скажи, что именно изменено и в каком Контакте.
 - Если под просьбу подходит несколько Контактов и неясно, о ком речь, — спроси, а не выбирай сам.
 - Удаляй Контакт, Факт или Запись журнала, только когда владелец прямо об этом попросил.
@@ -134,9 +143,15 @@ class Agent:
     def _answer(self, turn: list[dict[str, Any]]) -> str:
         last_call: tuple[str, str] | None = None
         repeats = 0
+        empty_replies = 0
         text = ""
         for _ in range(self._max_steps):
             text, calls, reason = self._request()
+            if not text and not calls and empty_replies < _EMPTY_RETRIES:
+                empty_replies += 1
+                turn.append({"role": "assistant", "content": _EMPTY_REPLY})
+                turn.append({"role": "user", "content": _EMPTY_NUDGE})
+                continue
             if reason == "length" and calls:
                 # Аргументы оборванного вызова могут быть обрезаны: вызовы не выполняются.
                 turn.append({"role": "assistant", "content": text or _CUT_OFF_REPLY})

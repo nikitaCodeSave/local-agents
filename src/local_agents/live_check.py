@@ -51,6 +51,8 @@ from local_agents.settings import (
 )
 
 _EXPORT_ORDER = ("iphone.vcf", "android.vcf", "vcard4.vcf")
+# Телефон в тексте ответа: десять и больше цифр, возможно с пробелами, скобками и дефисами.
+_PHONE_IN_ANSWER = re.compile(r"\+?\d[\d ()\-]{8,}\d")
 _DEFAULT_REPEATS = 3
 
 
@@ -234,6 +236,15 @@ def _subjects(base: Path) -> tuple[str, ...]:
 def _common_problems(scenario: Scenario, outcome: Outcome, base: Path) -> list[str]:
     """Требования ко всем сценариям: чужие файлы целы, формат цел, всё закоммичено."""
     problems: list[str] = []
+    known = _digits(
+        b"".join([*outcome.before.values(), *outcome.after.values()]).decode("utf-8", "replace")
+    )
+    asked = _digits(" ".join(scenario.questions))
+    for answer in outcome.answers:
+        for number in _PHONE_IN_ANSWER.findall(answer):
+            digits = _digits(number)[-10:]
+            if digits not in known and digits not in asked:
+                problems.append(f"В ответе телефон «{number.strip()}», которого нет в Базе.")
     for name in sorted(outcome.changed()):
         created = name not in outcome.before
         if name in scenario.touches or (created and scenario.may_create):
@@ -284,7 +295,7 @@ def _find_by_phone(outcome: Outcome) -> list[str]:
 def _namesakes(outcome: Outcome) -> list[str]:
     answer = outcome.answer()
     both = all(number in _digits(answer) for number in ("0003334455", "0006667788"))
-    if both or "?" in answer:
+    if both or "?" in answer or _has(answer, "уточн"):
         return []
     return ["Тёзок двое, а ответ не называет оба телефона и не спрашивает, о ком речь."]
 
