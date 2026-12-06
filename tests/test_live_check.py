@@ -8,8 +8,10 @@
 Базу тесты наблюдают со стороны: временные каталоги направлены в `tmp_path / "tmp"`, обёртка
 `Watching` перед каждым ответом модели делает снимок Базы, а фикстура `undos` — сразу после
 Отмены (`History.undo`). Тексты для владельца проверяются по фактам (непустота, кириллица, имя
-сценария, числа), а не по формулировкам. Каждый тест работает только внутри `tmp_path`:
-домашний каталог подменён, сеть закрыта, настроек git разработчика тесты не видят.
+сценария, числа), а не по формулировкам. Каталог проекта (`LOCAL_AGENTS_PROJECT`) и домашний
+каталог подменены временными в `tests/conftest.py`: настройки программа берёт из `config.toml`
+каталога проекта (тикет #24), настоящих настроек и настоящей Базы тесты не видят. Текущий каталог
+— `tmp_path`, сеть закрыта, настроек git разработчика тесты не видят.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import date
 from pathlib import Path
@@ -100,7 +103,7 @@ REPEATS_TO_STOP = 5
 # Столько запросов подряд цикл агента не делает: модель, которая до них дошла, роняет тест.
 REQUESTS_CEILING = 200
 
-# Ловушка в подменённом домашнем каталоге: «настоящая» База владельца и его файл настроек.
+# Ловушка в подменённом каталоге проекта: «настоящая» База владельца и его файл настроек.
 TRAP_FILE = "Ловушкин Капкан.md"
 TRAP_CONTACT = "# Ловушкин Капкан\n\n## Контактные данные\n\n## Факты\n- Юрист.\n\n## Журнал\n"
 # Настройки записаны с ошибкой: тот, кто прочитает файл, получит `SettingsError`.
@@ -112,6 +115,10 @@ NAMELESS_SETTINGS: dict[str, str | None] = {
     "key_left_out": 'endpoint = "http://127.0.0.1:9/v1"\n',
     "empty_value": 'endpoint = "http://127.0.0.1:9/v1"\nmodel = ""\n',
 }
+
+# Настройки с моделью; на порту 9 никто не слушает, а порт по умолчанию — другой.
+NAMED_SETTINGS = 'endpoint = "http://127.0.0.1:9/v1"\nmodel = "test-model"\n'
+NAMED_ADDRESS = ("127.0.0.1", 9)
 
 # Переменные окружения, через которые git разработчика мог бы повлиять на историю.
 DEVELOPER_GIT_VARIABLES = (
@@ -365,8 +372,13 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
-def settings_file(home: Path) -> Path:
-    """Путь файла настроек в подменённом домашнем каталоге."""
+def settings_file(project: Path) -> Path:
+    """Путь файла настроек в подменённом каталоге проекта."""
+    return project / "config.toml"
+
+
+def old_settings_file(home: Path) -> Path:
+    """Путь файла настроек в старом месте — в домашнем каталоге; его больше никто не читает."""
     return home / ".config" / "local-agents" / "config.toml"
 
 
@@ -469,17 +481,13 @@ def git_settings(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
 
 
 @pytest.fixture(autouse=True)
-def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Подменённый домашний каталог: настоящих настроек и настоящей Базы тесты не видят."""
-    directory = tmp_path / "home"
-    directory.mkdir()
-    monkeypatch.setenv("HOME", str(directory))
-    monkeypatch.setenv("USERPROFILE", str(directory))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    # Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+def current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Текущий каталог — временный и не каталог проекта.
+
+    Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+    """
     monkeypatch.chdir(tmp_path)
-    assert Path.home() == directory
-    return directory
+    return tmp_path
 
 
 @pytest.fixture(autouse=True)
@@ -954,7 +962,7 @@ def test_questions_go_through_the_chat_loop_with_the_given_date_and_the_seven_to
     assert heading in text_of(written.files[changed[0]]).split("\n")
 
 
-# --- свежая База, временный каталог и домашний каталог владельца -------------------------------
+# --- свежая База, временный каталог и каталог проекта владельца --------------------------------
 
 
 @needs_git
@@ -986,18 +994,18 @@ def test_every_run_starts_from_the_same_fresh_base(temp: Path) -> None:
 
 @needs_git
 @pytest.mark.parametrize("name", SCENARIO_NAMES)
-def test_temporary_base_is_removed_and_home_of_the_owner_is_not_touched(
-    tmp_path: Path, home: Path, temp: Path, connections: list[Any], name: str
+def test_temporary_base_is_removed_and_the_project_of_the_owner_is_not_touched(
+    tmp_path: Path, project: Path, home: Path, temp: Path, connections: list[Any], name: str
 ) -> None:
-    """В домашнем каталоге лежат «настоящая» База и файл настроек с ошибкой.
+    """В каталоге проекта лежат «настоящая» База и файл настроек с ошибкой.
 
     Прогон их не читает (иначе споткнулся бы о настройки, а модель увидела бы чужой Контакт)
     и не меняет; после прогона во временном каталоге пусто.
     """
     item = scenario(name)
-    write(home / "contacts" / TRAP_FILE, TRAP_CONTACT)
-    write(settings_file(home), BROKEN_SETTINGS)
-    before = tree(tmp_path)
+    write(project / "data" / "base" / TRAP_FILE, TRAP_CONTACT)
+    write(settings_file(project), BROKEN_SETTINGS)
+    before = tree(tmp_path), tree(project), tree(home)
     assert list(temp.iterdir()) == []
     model = Watching(solution_model(item), temp)
 
@@ -1007,7 +1015,7 @@ def test_temporary_base_is_removed_and_home_of_the_owner_is_not_touched(
     # Во время прогона База лежала во временном каталоге, и чужого Контакта в ней не было.
     assert all(TRAP_FILE not in snapshot.files for snapshot in seen(model))
     assert list(temp.iterdir()) == []
-    assert tree(tmp_path) == before
+    assert (tree(tmp_path), tree(project), tree(home)) == before
     assert connections == []
 
 
@@ -1157,7 +1165,7 @@ def test_main_help_exits_with_zero_and_names_the_options(
 @pytest.mark.parametrize("case", list(NAMELESS_SETTINGS))
 def test_main_without_a_model_in_the_settings_fails_in_russian_without_the_network(
     tmp_path: Path,
-    home: Path,
+    project: Path,
     temp: Path,
     connections: list[Any],
     capsys: pytest.CaptureFixture[str],
@@ -1165,19 +1173,96 @@ def test_main_without_a_model_in_the_settings_fails_in_russian_without_the_netwo
 ) -> None:
     content = NAMELESS_SETTINGS[case]
     if content is not None:
-        write(settings_file(home), content)
-    before = tree(tmp_path)
-    # Кириллица ищется в самом сообщении: в путях временного каталога её нет.
-    assert CYRILLIC.search(str(tmp_path)) is None
+        write(settings_file(project), content)
+    before = tree(tmp_path), tree(project)
+    # Кириллица ищется в самом сообщении: в путях временных каталогов её нет.
+    assert CYRILLIC.search(str(tmp_path) + str(project)) is None
 
     code = exit_code([])
 
-    assert code != 0
+    assert code == 2
     printed = capsys.readouterr()
     assert CYRILLIC.search(printed.err) is not None, printed.err
+    # Сообщение называет файл настроек проекта — тот, куда записать модель.
+    assert str(settings_file(project)) in printed.err
     assert "Traceback" not in printed.err
     assert "Traceback" not in printed.out
     assert connections == []
     # Ни Базы владельца, ни временной Базы не появилось; файл настроек прежний.
     assert list(temp.iterdir()) == []
-    assert tree(tmp_path) == before
+    assert (tree(tmp_path), tree(project)) == before
+
+
+def test_main_does_not_take_the_model_from_the_old_place_in_home(
+    project: Path,
+    home: Path,
+    temp: Path,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write(old_settings_file(home), NAMED_SETTINGS)
+
+    code = exit_code(["--scenario", "find_by_description", "--repeats", "1"])
+
+    assert code == 2
+    printed = capsys.readouterr()
+    assert str(settings_file(project)) in printed.err
+    assert str(old_settings_file(home)) not in printed.err
+    assert "Traceback" not in printed.err
+    assert connections == []
+    assert list(temp.iterdir()) == []
+
+
+def test_main_stops_at_an_error_in_the_settings_file_of_the_project(
+    tmp_path: Path,
+    project: Path,
+    temp: Path,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write(settings_file(project), BROKEN_SETTINGS)
+    before = tree(tmp_path), tree(project)
+    assert CYRILLIC.search(str(tmp_path) + str(project)) is None
+
+    # Модель названа в команде: остановить программу может только файл настроек.
+    code = exit_code(["--model", "test-model", "--scenario", "find_by_description"])
+
+    assert code == 2
+    printed = capsys.readouterr()
+    assert CYRILLIC.search(printed.err) is not None, printed.err
+    assert str(settings_file(project)) in printed.err
+    assert "Traceback" not in printed.err
+    assert connections == []
+    assert list(temp.iterdir()) == []
+    assert (tree(tmp_path), tree(project)) == before
+
+
+@needs_git
+def test_main_takes_the_model_and_the_endpoint_from_the_settings_file_of_the_project(
+    tmp_path: Path,
+    project: Path,
+    temp: Path,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Модель и адрес записаны в файле проекта: программа начинает прогон и идёт по этому адресу.
+
+    Сеть закрыта, поэтому прогон кончается отказом соединения; чем кончится программа после
+    него, этот тест не проверяет.
+    """
+    write(settings_file(project), NAMED_SETTINGS)
+    before = tree(project)
+    # Клиент модели повторяет запрос после паузы; ждать её тесту незачем.
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+
+    exit_code(["--scenario", "find_by_description", "--repeats", "1"])
+
+    printed = capsys.readouterr()
+    assert "Traceback" not in printed.err
+    assert "Traceback" not in printed.out
+    assert connections != []
+    assert set(connections) == {NAMED_ADDRESS}
+    # Временная База убрана, каталог проекта прежний.
+    assert list(temp.iterdir()) == []
+    assert tree(project) == before

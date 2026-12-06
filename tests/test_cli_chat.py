@@ -1,11 +1,15 @@
 """Приёмочные тесты команд `chat` и `undo` и настроек в программе `contacts` — тикет #13.
 
+Место файла настроек и Базы по умолчанию — из тикета #24: `config.toml` и `data/base` в каталоге
+проекта.
+
 `main` вызывается напрямую, без запуска подпроцесса; вывод читается через `capsys`. Проверяется
-то, что видит владелец: код завершения, stdout, stderr и каталог Базы с её Историей. Домашний
-каталог подменён, `XDG_CONFIG_HOME` убран: файл настроек лежит во временном каталоге, настоящие
-`~/.config` и `~/contacts` тесты не видят. Ввод пуст, сеть закрыта: команда, которая попробует
-соединиться с моделью, получит отказ, а тест это заметит. Тексты проверяются по фактам (текст
-`SettingsError`, тема коммита, имя ключа, путь), а не по формулировкам.
+то, что видит владелец: код завершения, stdout, stderr и каталог Базы с её Историей. Каталог
+проекта (`LOCAL_AGENTS_PROJECT`) и домашний каталог подменены временными в `tests/conftest.py`:
+настоящих `config.toml` и `data/` тесты не видят; текущий каталог — `tmp_path`. Ввод пуст, сеть
+закрыта: команда, которая попробует соединиться с моделью, получит отказ, а тест это заметит.
+Тексты проверяются по фактам (текст `SettingsError`, тема коммита, имя ключа, путь), а не по
+формулировкам.
 """
 
 from __future__ import annotations
@@ -167,19 +171,24 @@ def agent_change(root: Path, tool: str) -> str:
     return subjects(root)[0]
 
 
-def settings_file(home: Path) -> Path:
-    """Путь файла настроек в подменённом домашнем каталоге."""
+def settings_file(project: Path) -> Path:
+    """Путь файла настроек в подменённом каталоге проекта."""
+    return project / "config.toml"
+
+
+def old_settings_file(home: Path) -> Path:
+    """Путь файла настроек в старом месте — в домашнем каталоге; его больше никто не читает."""
     return home / ".config" / "local-agents" / "config.toml"
 
 
-def configure(home: Path, **values: Any) -> Path:
+def configure(project: Path, **values: Any) -> Path:
     """Пишет файл настроек с заданными ключами; строки и числа записываются как в TOML."""
     lines = [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in values.items()]
-    return write(settings_file(home), "".join(line + "\n" for line in lines))
+    return write(settings_file(project), "".join(line + "\n" for line in lines))
 
 
 def settings_error() -> str:
-    """Текст `SettingsError`, с которым настройки отказываются читать файл из домашнего каталога."""
+    """Текст `SettingsError`, с которым настройки отказываются читать файл из каталога проекта."""
     # Модуль настроек подключается здесь, а не в начале файла: пока его нет, тесты команд падают
     # каждый на своей проверке, а не все разом при сборе.
     from local_agents.settings import SettingsError, load_settings
@@ -220,17 +229,13 @@ def git_settings(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
 
 
 @pytest.fixture(autouse=True)
-def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Подменённый домашний каталог: настоящих настроек и настоящей Базы тесты не видят."""
-    directory = tmp_path / "home"
-    directory.mkdir()
-    monkeypatch.setenv("HOME", str(directory))
-    monkeypatch.setenv("USERPROFILE", str(directory))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    # Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+def current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Текущий каталог — временный и не каталог проекта.
+
+    Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+    """
     monkeypatch.chdir(tmp_path)
-    assert Path.home() == directory
-    return directory
+    return tmp_path
 
 
 class EmptyInput(io.StringIO):
@@ -359,9 +364,9 @@ def test_undo_with_nothing_to_undo_says_so_in_russian_and_fails(
 
 @needs_git
 def test_chat_with_no_input_creates_the_base_and_exits_without_touching_the_model(
-    tmp_path: Path, home: Path, connections: list[Any], capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, project: Path, connections: list[Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    configure(home, endpoint=ENDPOINT, model=MODEL_NAME)
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME)
     base = tmp_path / "base"
 
     code = main(["chat", "--base", str(base)])
@@ -376,9 +381,9 @@ def test_chat_with_no_input_creates_the_base_and_exits_without_touching_the_mode
 
 @needs_git
 def test_chat_commits_manual_edits_at_start(
-    tmp_path: Path, home: Path, connections: list[Any]
+    tmp_path: Path, project: Path, connections: list[Any]
 ) -> None:
-    configure(home, endpoint=ENDPOINT, model=MODEL_NAME)
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME)
     base = tmp_path / "base"
     write(base / FILE, contact(NAME))
 
@@ -393,39 +398,66 @@ def test_chat_commits_manual_edits_at_start(
 @pytest.mark.parametrize("case", list(NAMELESS_SETTINGS))
 def test_chat_does_not_start_until_the_settings_name_the_llm(
     tmp_path: Path,
-    home: Path,
+    project: Path,
     connections: list[Any],
     capsys: pytest.CaptureFixture[str],
     case: str,
 ) -> None:
     content = NAMELESS_SETTINGS[case]
     if content is not None:
-        write(settings_file(home), content)
-    # Имя ключа ищется в самом сообщении: в путях временного каталога его нет.
-    assert "model" not in str(tmp_path)
+        write(settings_file(project), content)
+    # Имя ключа и имя образца ищутся в самом сообщении: в путях временных каталогов их нет.
+    assert "model" not in str(tmp_path) + str(project)
+    assert "config.example.toml" not in str(tmp_path) + str(project)
 
     code = exit_code(["chat", "--base", str(tmp_path / "base")])
 
-    assert code != 0
+    assert code == 2
     printed = capsys.readouterr()
     assert "model" in printed.err
-    assert str(settings_file(home)) in printed.err
+    assert str(settings_file(project)) in printed.err
+    assert "config.example.toml" in printed.err
     assert_no_traceback(printed)
     assert connections == []
+
+
+def test_chat_does_not_take_the_llm_from_the_old_place_in_home(
+    tmp_path: Path,
+    project: Path,
+    home: Path,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    old = f'endpoint = "{ENDPOINT}"\nmodel = "{MODEL_NAME}"\nbase = "{tmp_path}/old-base"\n'
+    write(old_settings_file(home), old)
+
+    code = exit_code(["chat"])
+
+    assert code == 2
+    printed = capsys.readouterr()
+    assert str(settings_file(project)) in printed.err
+    assert str(old_settings_file(home)) not in printed.err
+    assert_no_traceback(printed)
+    assert connections == []
+    assert not (tmp_path / "old-base").exists()
 
 
 # --- ошибка в файле настроек -------------------------------------------------------------------
 
 
 def command(name: str, source: Path) -> list[str]:
+    """Вызов команды; `import_from_the_directory` — импорт без файлов, из каталога выгрузок."""
+    if name == "import_from_the_directory":
+        return ["import"]
     return ["import", str(source)] if name == "import" else [name]
 
 
 @pytest.mark.parametrize("broken", list(BROKEN_SETTINGS))
 @pytest.mark.parametrize("with_base", [False, True], ids=["base_from_settings", "base_given"])
-@pytest.mark.parametrize("name", ["chat", "undo", "import"])
+@pytest.mark.parametrize("name", ["chat", "undo", "import", "import_from_the_directory"])
 def test_error_in_the_settings_file_stops_every_command(
     tmp_path: Path,
+    project: Path,
     home: Path,
     source: Path,
     connections: list[Any],
@@ -434,46 +466,127 @@ def test_error_in_the_settings_file_stops_every_command(
     with_base: bool,
     broken: str,
 ) -> None:
-    write(settings_file(home), BROKEN_SETTINGS[broken])
+    write(settings_file(project), BROKEN_SETTINGS[broken])
+    # Выгрузка лежит и в каталоге выгрузок: импорт без файлов остановят только настройки.
+    exports = project / "data" / "import"
+    write(exports / "phone.vcf", source.read_text(encoding="utf-8"))
     expected = settings_error()
     assert expected.strip() != ""
+    assert str(settings_file(project)) in expected
     base = tmp_path / "base"
     argv = command(name, source) + (["--base", str(base)] if with_base else [])
 
     code = exit_code(argv)
 
-    assert code != 0
+    assert code == 2
     printed = capsys.readouterr()
     assert expected in printed.err
+    assert str(settings_file(project)) in printed.err
     assert_no_traceback(printed)
     # Команда не начала работу: ни заданной Базы, ни Базы по умолчанию не появилось.
     assert not base.exists()
+    assert not (project / "data" / "base").exists()
     assert not (home / "contacts").exists()
     assert connections == []
 
 
-# --- База из настроек и `--base` ---------------------------------------------------------------
+# --- База по умолчанию, База из настроек и `--base` --------------------------------------------
+
+# Ключ `base` в файле настроек -> каталог Базы: `{project}`, `{home}` и `{tmp}` — каталог проекта,
+# домашний каталог и каталог теста, он же текущий.
+BASES: dict[str, tuple[str, str]] = {
+    "tilde": ("~/people", "{home}/people"),
+    "absolute": ("{tmp}/people", "{tmp}/people"),
+    "relative": ("people", "{project}/people"),
+}
 
 
-@pytest.mark.parametrize("written", ["~/people", "{tmp}/people"], ids=["tilde", "absolute"])
-def test_import_without_base_takes_the_base_from_the_settings(
-    tmp_path: Path, home: Path, source: Path, capsys: pytest.CaptureFixture[str], written: str
+def base_from_settings(case: str, project: Path, home: Path, tmp_path: Path) -> Path:
+    """Записывает в файл настроек проекта модель и ключ `base`; возвращает каталог Базы."""
+    written, expected = (
+        text.format(project=project, home=home, tmp=tmp_path) for text in BASES[case]
+    )
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME, base=written)
+    return Path(expected)
+
+
+def assert_no_other_bases(project: Path, home: Path, tmp_path: Path, base: Path) -> None:
+    """Базы нет ни в одном месте, кроме `base`: ни по умолчанию, ни в старом, ни в текущем."""
+    places = [project / "data" / "base", home / "contacts", project / "people", tmp_path / "people"]
+    for place in places:
+        if place != base:
+            assert not place.exists(), place
+
+
+@needs_git
+def test_import_without_base_and_without_settings_puts_the_contacts_into_data_base(
+    project: Path, home: Path, source: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    configure(home, base=written.replace("{tmp}", str(tmp_path)))
-    base = (home if written.startswith("~") else tmp_path) / "people"
+    code = main(["import", str(source)])
+
+    assert code == 0
+    assert sorted(base_files(project / "data" / "base")) == [IMPORTED]
+    assert not (home / "contacts").exists()
+    assert capsys.readouterr().out.strip() != ""
+
+
+@needs_git
+def test_chat_without_base_and_without_base_in_the_settings_works_in_data_base(
+    tmp_path: Path, project: Path, home: Path, connections: list[Any]
+) -> None:
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME)
+    base = project / "data" / "base"
+
+    code = main(["chat"])
+
+    assert code == 0
+    assert (base / ".git").exists()
+    assert_no_other_bases(project, home, tmp_path, base)
+    assert connections == []
+
+
+@needs_git
+@pytest.mark.parametrize("configured", [False, True], ids=["no_settings", "settings_without_base"])
+def test_undo_without_base_and_without_base_in_the_settings_works_in_data_base(
+    project: Path, home: Path, capsys: pytest.CaptureFixture[str], configured: bool
+) -> None:
+    if configured:
+        configure(project, endpoint=ENDPOINT, model=MODEL_NAME)
+    base = make_base(project / "data" / "base")
+    before = base_files(base)
+    subject = agent_change(base, "edit")
+
+    code = main(["undo"])
+
+    assert code == 0
+    assert base_files(base) == before
+    assert subject in capsys.readouterr().out
+    assert not (home / "contacts").exists()
+
+
+@pytest.mark.parametrize("case", list(BASES))
+def test_import_without_base_takes_the_base_from_the_settings(
+    tmp_path: Path,
+    project: Path,
+    home: Path,
+    source: Path,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    base = base_from_settings(case, project, home, tmp_path)
 
     code = main(["import", str(source)])
 
     assert code == 0
     assert sorted(base_files(base)) == [IMPORTED]
-    assert not (home / "contacts").exists()
+    assert_no_other_bases(project, home, tmp_path, base)
     assert capsys.readouterr().out.strip() != ""
 
 
 def test_import_with_base_ignores_the_base_from_the_settings(
-    tmp_path: Path, home: Path, source: Path
+    tmp_path: Path, project: Path, home: Path, source: Path
 ) -> None:
-    configure(home, base=str(tmp_path / "from-settings"))
+    configure(project, base=str(tmp_path / "from-settings"))
     base = tmp_path / "given"
 
     code = main(["import", str(source), "--base", str(base)])
@@ -481,14 +594,28 @@ def test_import_with_base_ignores_the_base_from_the_settings(
     assert code == 0
     assert sorted(base_files(base)) == [IMPORTED]
     assert not (tmp_path / "from-settings").exists()
-    assert not (home / "contacts").exists()
+    assert_no_other_bases(project, home, tmp_path, base)
+
+
+def test_relative_base_on_the_command_line_is_counted_from_the_current_directory(
+    tmp_path: Path, project: Path, home: Path, source: Path
+) -> None:
+    configure(project, base="people")
+    assert Path.cwd() == tmp_path
+
+    code = main(["import", str(source), "--base", "given"])
+
+    assert code == 0
+    assert sorted(base_files(tmp_path / "given")) == [IMPORTED]
+    assert not (project / "given").exists()
+    assert_no_other_bases(project, home, tmp_path, tmp_path / "given")
 
 
 @needs_git
 def test_chat_with_base_ignores_the_base_from_the_settings(
-    tmp_path: Path, home: Path, connections: list[Any]
+    tmp_path: Path, project: Path, home: Path, connections: list[Any]
 ) -> None:
-    configure(home, endpoint=ENDPOINT, model=MODEL_NAME, base=str(tmp_path / "from-settings"))
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME, base=str(tmp_path / "from-settings"))
     base = tmp_path / "given"
 
     code = main(["chat", "--base", str(base)])
@@ -496,33 +623,33 @@ def test_chat_with_base_ignores_the_base_from_the_settings(
     assert code == 0
     assert (base / ".git").exists()
     assert not (tmp_path / "from-settings").exists()
-    assert not (home / "contacts").exists()
+    assert_no_other_bases(project, home, tmp_path, base)
     assert connections == []
 
 
 @needs_git
+@pytest.mark.parametrize("case", list(BASES))
 def test_chat_without_base_takes_the_base_from_the_settings(
-    tmp_path: Path, home: Path, connections: list[Any]
+    tmp_path: Path, project: Path, home: Path, connections: list[Any], case: str
 ) -> None:
-    base = tmp_path / "from-settings"
-    configure(home, endpoint=ENDPOINT, model=MODEL_NAME, base=str(base))
+    base = base_from_settings(case, project, home, tmp_path)
 
     code = main(["chat"])
 
     assert code == 0
     assert (base / ".git").exists()
-    assert not (home / "contacts").exists()
+    assert_no_other_bases(project, home, tmp_path, base)
     assert connections == []
 
 
 @needs_git
 def test_undo_with_base_ignores_the_base_from_the_settings(
-    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from_settings = make_base(tmp_path / "from-settings")
     agent_change(from_settings, "delete_contact")
     untouched = base_files(from_settings)
-    configure(home, base=str(from_settings))
+    configure(project, base=str(from_settings))
     given = make_base(tmp_path / "given")
     before = base_files(given)
     subject = agent_change(given, "edit")
@@ -533,23 +660,24 @@ def test_undo_with_base_ignores_the_base_from_the_settings(
     assert base_files(given) == before
     assert base_files(from_settings) == untouched
     assert subject in capsys.readouterr().out
+    assert not (project / "data" / "base").exists()
 
 
 @needs_git
+@pytest.mark.parametrize("case", list(BASES))
 def test_undo_without_base_takes_the_base_from_the_settings(
-    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, project: Path, home: Path, capsys: pytest.CaptureFixture[str], case: str
 ) -> None:
-    base = make_base(tmp_path / "from-settings")
+    base = make_base(base_from_settings(case, project, home, tmp_path))
     before = base_files(base)
     subject = agent_change(base, "edit")
-    configure(home, base=str(base))
 
     code = main(["undo"])
 
     assert code == 0
     assert base_files(base) == before
     assert subject in capsys.readouterr().out
-    assert not (home / "contacts").exists()
+    assert_no_other_bases(project, home, tmp_path, base)
 
 
 # --- пустой `--base` ---------------------------------------------------------------------------
@@ -605,7 +733,7 @@ def snapshot(root: Path) -> dict[str, Any]:
 @pytest.mark.parametrize("name", ["chat", "undo", "import"])
 def test_empty_base_is_refused_and_nothing_happens_in_the_current_directory(
     tmp_path: Path,
-    home: Path,
+    project: Path,
     source: Path,
     connections: list[Any],
     capsys: pytest.CaptureFixture[str],
@@ -613,7 +741,7 @@ def test_empty_base_is_refused_and_nothing_happens_in_the_current_directory(
     name: str,
     place: str,
 ) -> None:
-    configure(home, endpoint=ENDPOINT, model=MODEL_NAME)
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME)
     current = CURRENT_DIRECTORIES[place](tmp_path / "elsewhere")
     monkeypatch.chdir(current)
     assert Path.cwd() == current

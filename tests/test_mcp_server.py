@@ -2,8 +2,9 @@
 
 Сервер проверяется так, как им пользуется внешний агент: клиентом из пакета `mcp`. Тесты раздела
 «Сервер» подключают клиента к `build_server(toolbox)` в памяти, без подпроцессов. Тесты раздела
-«Команда» запускают `contacts mcp` подпроцессом и говорят с ним через stdio — три запуска на весь
-файл, по одному на пункт тикета; окружение подпроцесса задано явно, его stderr пишется в файл.
+«Команда» запускают `contacts mcp` подпроцессом и говорят с ним через stdio — четыре запуска на
+весь файл: по одному на пункт тикета #14 и один на Базу по умолчанию из тикета #24; окружение
+подпроцесса задано явно, вместе с подменённым каталогом проекта, его stderr пишется в файл.
 
 Клиент асинхронный, плагина для асинхронных тестов в репозитории нет: каждый тест — обычная
 функция, сценарий которой выполняется через `asyncio.run` с пределом времени. Сценарий только
@@ -11,9 +12,9 @@
 
 Проверяется то, что видит клиент (имя сервера, инструкции, список tools, результаты вызовов),
 файлы в каталоге Базы и её История — командами git, как в тестах истории. Тексты для модели
-сравниваются с текстом реестра (`toolbox.call`) на такой же Базе, а не с формулировками. Каждый
-тест работает только внутри `tmp_path`: домашний каталог подменён, настроек git разработчика
-тесты не видят.
+сравниваются с текстом реестра (`toolbox.call`) на такой же Базе, а не с формулировками. Каталог
+проекта (`LOCAL_AGENTS_PROJECT`) и домашний каталог подменены временными в `tests/conftest.py`,
+текущий каталог — `tmp_path`; настроек git разработчика тесты не видят.
 """
 
 from __future__ import annotations
@@ -308,15 +309,15 @@ def plain_box(root: Path) -> Toolbox:
     return Toolbox(contact_tools(root, today=lambda: TODAY))
 
 
-def settings_file(home: Path) -> Path:
-    """Путь файла настроек в подменённом домашнем каталоге."""
-    return home / ".config" / "local-agents" / "config.toml"
+def settings_file(project: Path) -> Path:
+    """Путь файла настроек в подменённом каталоге проекта."""
+    return project / "config.toml"
 
 
-def configure(home: Path, **values: Any) -> Path:
+def configure(project: Path, **values: Any) -> Path:
     """Пишет файл настроек с заданными ключами; строки и числа записываются как в TOML."""
     lines = [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in values.items()]
-    return write(settings_file(home), "".join(line + "\n" for line in lines))
+    return write(settings_file(project), "".join(line + "\n" for line in lines))
 
 
 # --- помощники: свои tools теста ---------------------------------------------------------------
@@ -426,17 +427,13 @@ def git_settings(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
 
 
 @pytest.fixture(autouse=True)
-def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Подменённый домашний каталог: настоящих настроек и настоящей Базы тесты не видят."""
-    directory = tmp_path / "home"
-    directory.mkdir()
-    monkeypatch.setenv("HOME", str(directory))
-    monkeypatch.setenv("USERPROFILE", str(directory))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    # Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+def current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Текущий каталог — временный и не каталог проекта.
+
+    Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+    """
     monkeypatch.chdir(tmp_path)
-    assert Path.home() == directory
-    return directory
+    return tmp_path
 
 
 @pytest.fixture
@@ -467,8 +464,9 @@ def twin(tmp_path: Path) -> Path:
 class Launcher:
     """Запуск `contacts <аргументы>` подпроцессом и сеанс клиента с ним через stdio."""
 
-    def __init__(self, folder: Path, home: Path, git_settings: Path) -> None:
+    def __init__(self, folder: Path, project: Path, home: Path, git_settings: Path) -> None:
         self._folder = folder
+        self._project = project
         self._home = home
         self._git_settings = git_settings
         self._errors = folder / "server-stderr.txt"
@@ -490,6 +488,7 @@ class Launcher:
         # Окружение задано явно. Клиент добавляет к нему только `LOGNAME`, `SHELL`, `TERM` и
         # `USER`: `XDG_CONFIG_HOME` и переменных git разработчика подпроцесс не получает.
         environment = {
+            "LOCAL_AGENTS_PROJECT": str(self._project),
             "HOME": str(self._home),
             "USERPROFILE": str(self._home),
             "PATH": os.environ.get("PATH", os.defpath) if path is None else path,
@@ -530,9 +529,13 @@ class Launcher:
 
 
 @pytest.fixture
-def launcher(tmp_path: Path, home: Path, git_settings: Path) -> Launcher:
-    """Запускает сервер подпроцессом; тест вызывает `session` один раз."""
-    return Launcher(tmp_path, home, git_settings)
+def launcher(tmp_path: Path, project: Path, home: Path, git_settings: Path) -> Launcher:
+    """Запускает сервер подпроцессом; тест вызывает `session` один раз.
+
+    Подпроцесс получает те же подменённые каталог проекта и домашний каталог, что и тест,
+    а запускается из `tmp_path` — не из каталога проекта.
+    """
+    return Launcher(tmp_path, project, home, git_settings)
 
 
 # --- сервер: имя и инструкции ------------------------------------------------------------------
@@ -845,7 +848,7 @@ def test_server_answers_the_client_while_a_tool_is_running() -> None:
 
 @needs_git
 def test_command_serves_the_base_given_on_the_command_line_and_keeps_its_history(
-    tmp_path: Path, launcher: Launcher, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, project: Path, launcher: Launcher, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base = tmp_path / "base"
     # Ручная правка до запуска сервера; репозитория в каталоге ещё нет.
@@ -876,6 +879,8 @@ def test_command_serves_the_base_given_on_the_command_line_and_keeps_its_history
     # `create_contact`: файл в заданном каталоге и один коммит, который называет tool и Контакт.
     assert not created.is_error, created.content
     assert (base / NEW_FILE).is_file()
+    # `--base` важнее Базы по умолчанию: в каталоге проекта её не появилось.
+    assert not (project / "data").exists()
     assert len(seen["at_start"]) == 1
     assert len(seen["after_create"]) == 2
     assert "create_contact" in seen["after_create"][0]
@@ -946,11 +951,12 @@ def test_command_without_git_serves_and_warns_in_russian_on_stderr(
 
 
 def test_command_without_base_takes_the_base_and_the_window_from_the_settings(
-    tmp_path: Path, home: Path, launcher: Launcher
+    tmp_path: Path, project: Path, home: Path, launcher: Launcher
 ) -> None:
-    base = tmp_path / "from-settings"
+    # Относительный путь в ключе `base` — от каталога проекта; сервер запущен из `tmp_path`.
+    base = project / "people"
     twin = tmp_path / "twin"
-    configure(home, base=str(base), context_window=1024)
+    configure(project, base="people", context_window=1024)
     text = long_contact(NAME, facts=200)
     last_fact = "Факт номер 200 из 200."
     write(base / FILE, text)
@@ -976,10 +982,37 @@ def test_command_without_base_takes_the_base_and_the_window_from_the_settings(
     assert launcher.faults == []
     assert not created.is_error, created.content
     assert (base / NEW_FILE).is_file()
+    # Ни Базы по умолчанию, ни Базы в текущем каталоге сервера, ни Базы в старом месте.
+    assert not (project / "data").exists()
+    assert not (tmp_path / "people").exists()
     assert not (home / "contacts").exists()
     assert not read.is_error, read.content
     assert last_fact not in only_text(read)
     assert only_text(read) == expected.text
+
+
+def test_command_without_base_and_without_settings_serves_data_base_of_the_project(
+    tmp_path: Path, project: Path, home: Path, launcher: Launcher
+) -> None:
+    base = project / "data" / "base"
+    write(base / FILE, contact(NAME))
+    assert not settings_file(project).exists()
+
+    async def scenario(client: Client) -> tuple[types.CallToolResult, types.CallToolResult]:
+        created = await client.call_tool("create_contact", {"name": NEW_NAME})
+        read = await client.call_tool("read", {"path": FILE})
+        return created, read
+
+    created, read = launcher.session(["mcp"], scenario)
+
+    assert launcher.faults == []
+    assert not created.is_error, created.content
+    assert (base / NEW_FILE).is_file()
+    assert not read.is_error, read.content
+    assert only_text(read) == contact(NAME)
+    # Сервер запущен из `tmp_path`: Базы нет ни там, ни в старом месте.
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["server-stderr.txt"]
+    assert not (home / "contacts").exists()
 
 
 # --- команда: без подпроцесса ------------------------------------------------------------------
@@ -988,14 +1021,15 @@ def test_command_without_base_takes_the_base_and_the_window_from_the_settings(
 @pytest.mark.parametrize("broken", list(BROKEN_SETTINGS))
 def test_error_in_the_settings_file_stops_the_command(
     tmp_path: Path,
+    project: Path,
     home: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     broken: str,
 ) -> None:
-    write(settings_file(home), BROKEN_SETTINGS[broken])
-    # Кириллица в stderr — из сообщения: в путях временного каталога её нет.
-    assert CYRILLIC.search(str(tmp_path)) is None
+    write(settings_file(project), BROKEN_SETTINGS[broken])
+    # Кириллица в stderr — из сообщения: в путях временных каталогов её нет.
+    assert CYRILLIC.search(str(tmp_path) + str(project)) is None
     # Команда известна программе: иначе ненулевой код и русский текст дал бы неверный вызов.
     assert main(["mcp", "--help"]) == 0
     capsys.readouterr()
@@ -1004,12 +1038,14 @@ def test_error_in_the_settings_file_stops_the_command(
 
     code = main(["mcp"])
 
-    assert code != 0
+    assert code == 2
     printed = capsys.readouterr()
     assert printed.out == ""
     assert CYRILLIC.search(printed.err) is not None, printed.err
+    assert str(settings_file(project)) in printed.err
     assert "Traceback" not in printed.err
-    # Команда не начала работу: Базы по умолчанию не появилось.
+    # Команда не начала работу: Базы по умолчанию не появилось — ни в проекте, ни в старом месте.
+    assert not (project / "data").exists()
     assert not (home / "contacts").exists()
 
 
