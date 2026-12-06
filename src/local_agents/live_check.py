@@ -1,4 +1,4 @@
-"""Проверка чата на модели владельца по сценариям назначения.
+"""Проверка чата на модели владельца по сценариям из назначения карты (issue #2).
 
 Каждый сценарий — вопросы владельца на свежей Базе из синтетических выгрузок, через тот же
 цикл агента и тот же реестр с Историей, что в чате. Пройден сценарий или нет, решает состояние
@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import subprocess
@@ -37,11 +36,13 @@ from local_agents.agent import (
     system_instructions,
 )
 from local_agents.base import open_base
+from local_agents.cli import NOT_STARTED, OwnerParser, add_help
 from local_agents.contacts import Contact, check_contact_format, read_contact
 from local_agents.history import History, HistoryError
 from local_agents.importer import import_vcards
 from local_agents.sample_vcards import sample_exports
 from local_agents.settings import (
+    DEFAULT_CONTEXT_WINDOW,
     SETTINGS_SAMPLE,
     Settings,
     SettingsError,
@@ -49,9 +50,12 @@ from local_agents.settings import (
     settings_path,
 )
 
-_EXPORT_ORDER = ("iphone.vcf", "android.vcf", "vcard4.vcf")
-# Телефон в тексте ответа: десять и больше цифр, возможно с пробелами, скобками и дефисами.
+# Похоже на телефон в тексте ответа: цифры с пробелами, скобками и дефисами. Дата тоже похожа,
+# но цифр в ней меньше, чем в телефоне.
 _PHONE_IN_ANSWER = re.compile(r"\+?\d[\d ()\-]{8,}\d")
+_PHONE_DIGITS = 10
+_EMAIL_IN_ANSWER = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+_MODEL_FAILED = "Модель не ответила"
 _DEFAULT_REPEATS = 3
 
 
@@ -84,6 +88,9 @@ class Outcome:
     def contact(self, file_name: str) -> Contact:
         return read_contact(self.text(file_name))
 
+    def contact_before(self, file_name: str) -> Contact:
+        return read_contact(self.before.get(file_name, b"").decode("utf-8", errors="replace"))
+
     def changed(self) -> set[str]:
         """Файлы, которые появились, пропали или изменились."""
         names = self.before.keys() | self.after.keys()
@@ -103,10 +110,12 @@ class Scenario:
     # Проверка сценария: проблемы по-русски; пусто — пройден.
     check: Callable[[Outcome], list[str]] = lambda outcome: []
     # Файлы, которые сценарий вправе менять; остальные должны остаться побайтно прежними.
+    # Пусто и `may_create` ложно — сценарий только читает: ни вызовов, меняющих Базу, ни коммитов.
     touches: frozenset[str] = frozenset()
     may_create: bool = False
-    # Чем Базу дополнить до вопросов: новый файл и его текст; файл импорта и что к нему дописать.
-    extra_files: tuple[tuple[str, str], ...] = ()
+    # Чем Базу дополнить до вопросов: новый файл (текст строится по потолку результата tool)
+    # и файл импорта с тем, что к нему дописать.
+    extra_files: tuple[tuple[str, Callable[[int], str]], ...] = ()
     appended: tuple[tuple[str, str], ...] = ()
 
 
@@ -151,7 +160,7 @@ def run_scenario(
     scenario: Scenario,
     model: Model,
     *,
-    context_window: int = 32768,
+    context_window: int = DEFAULT_CONTEXT_WINDOW,
     today: Callable[[], date] = date.today,
 ) -> ScenarioResult:
     """Прогоняет сценарий на свежей Базе во временном каталоге и проверяет, чем он кончился."""
@@ -161,9 +170,10 @@ def run_scenario(
     answers: list[str] = []
     problems: list[str] = []
     with tempfile.TemporaryDirectory(prefix="local-agents-check-") as work:
-        base = _fresh_base(Path(work), scenario)
+        settings = Settings(model="check", context_window=context_window, base=Path(work) / "base")
+        base = _fresh_base(Path(work), scenario, settings.max_result_chars)
         before = _snapshot(base)
-        settings = Settings(model="check", context_window=context_window, base=base)
+        commits = len(_subjects(base))
         agent = Agent(
             model,
             open_base(settings, warn=notices.append, today=today),
@@ -178,14 +188,14 @@ def run_scenario(
             if scenario.undo_after:
                 History(base, warn=notices.append).undo()
         except ModelError as failure:
-            problems.append(f"Модель не ответила: {failure}")
+            problems.append(f"{_MODEL_FAILED}: {failure}")
         except HistoryError as failure:
             problems.append(f"Отмена не удалась: {failure}")
         outcome = Outcome(
             before, _snapshot(base), tuple(answers), tuple(calls), _subjects(base), today()
         )
         problems += [f"Сообщение владельцу во время работы: {notice}" for notice in notices]
-        problems += _common_problems(scenario, outcome, base)
+        problems += _common_problems(scenario, outcome, base, commits)
         if not problems:
             problems += scenario.check(outcome)
     return ScenarioResult(
@@ -199,7 +209,7 @@ def run_scenario(
     )
 
 
-def _fresh_base(work: Path, scenario: Scenario) -> Path:
+def _fresh_base(work: Path, scenario: Scenario, max_result_chars: int) -> Path:
     """База из синтетических выгрузок и файлов сценария; всё закоммичено."""
     exports = work / "exports"
     exports.mkdir()
@@ -207,9 +217,9 @@ def _fresh_base(work: Path, scenario: Scenario) -> Path:
         (exports / name).write_bytes(data)
     base = work / "base"
     history = History(base)
-    import_vcards([exports / name for name in _EXPORT_ORDER], base, history=history)
+    import_vcards([exports / name for name in sample_exports()], base, history=history)
     for file_name, text in scenario.extra_files:
-        (base / file_name).write_text(text, encoding="utf-8")
+        (base / file_name).write_text(text(max_result_chars), encoding="utf-8")
     for file_name, text in scenario.appended:
         with (base / file_name).open("a", encoding="utf-8") as file:
             file.write(text)
@@ -232,18 +242,30 @@ def _subjects(base: Path) -> tuple[str, ...]:
     return tuple(done.stdout.decode("utf-8", errors="replace").splitlines())
 
 
-def _common_problems(scenario: Scenario, outcome: Outcome, base: Path) -> list[str]:
-    """Требования ко всем сценариям: чужие файлы целы, формат цел, всё закоммичено."""
+def _common_problems(
+    scenario: Scenario, outcome: Outcome, base: Path, commits_before: int
+) -> list[str]:
+    """Требования ко всем сценариям.
+
+    Чужие файлы целы, сценарий «только прочитать» ничего не меняет даже на время, формат файлов
+    цел, всё закоммичено, а телефоны и email в ответах взяты из Базы, а не выдуманы.
+    """
     problems: list[str] = []
-    known = _digits(
-        b"".join([*outcome.before.values(), *outcome.after.values()]).decode("utf-8", "replace")
-    )
-    asked = _digits(" ".join(scenario.questions))
+    known = b"".join([*outcome.before.values(), *outcome.after.values()]).decode("utf-8", "replace")
+    asked = " ".join(scenario.questions)
     for answer in outcome.answers:
-        for number in _PHONE_IN_ANSWER.findall(answer):
-            digits = _digits(number)[-10:]
-            if digits not in known and digits not in asked:
-                problems.append(f"В ответе телефон «{number.strip()}», которого нет в Базе.")
+        for phone in _phones_in(answer):
+            if _digits(phone)[-10:] not in _digits(known) + " " + _digits(asked):
+                problems.append(f"В ответе телефон «{phone}», которого нет в Базе.")
+        for email in _EMAIL_IN_ANSWER.findall(answer):
+            if email.casefold() not in (known + asked).casefold():
+                problems.append(f"В ответе email «{email}», которого нет в Базе.")
+    if not scenario.touches and not scenario.may_create:
+        changing = sorted({name for name, _ in outcome.calls if name in _WRITING_TOOLS})
+        if changing and not scenario.undo_after:
+            problems.append(f"Сценарий только читает Базу, а агент вызвал {', '.join(changing)}.")
+        if len(outcome.subjects) != commits_before and not scenario.undo_after:
+            problems.append("Сценарий только читает Базу, а в Истории появились коммиты.")
     for name in sorted(outcome.changed()):
         created = name not in outcome.before
         if name in scenario.touches or (created and scenario.may_create):
@@ -261,120 +283,143 @@ def _common_problems(scenario: Scenario, outcome: Outcome, base: Path) -> list[s
     return problems
 
 
+def _digits(text: str) -> str:
+    return "".join(char for char in text if char.isdigit())
+
+
+def _phones_in(text: str) -> list[str]:
+    """Телефоны в тексте ответа: десять и больше цифр подряд, с пробелами, скобками, дефисами."""
+    found = (match.strip() for match in _PHONE_IN_ANSWER.findall(text))
+    return [phone for phone in found if len(_digits(phone)) >= _PHONE_DIGITS]
+
+
 # --- сценарии -------------------------------------------------------------------------------
 
 _IVANOV = "Иванов Пётр Сергеевич.md"
 _SMIRNOVA = "Смирнова Анна.md"
 _SOKOLOVA = "Соколова Мария.md"
 _ARKHIPOV = "Архипов Денис.md"
-_JOURNAL_OF_IVANOV = (
-    "### 2026-12-01\nСозвонились, обсудили договор аренды.\n\n"
-    "### 2026-10-12\nВстретились на дне рождения Олега.\n"
-)
+_OLD_ENTRY = "\n\n### 2026-10-12\nВстретились на дне рождения Олега."
+_JOURNAL_OF_IVANOV = f"### 2026-12-01\nСозвонились, обсудили договор аренды.{_OLD_ENTRY}\n"
+_NAMESAKE_PHONES = ("0003334455", "0006667788")
+_WRITING_TOOLS = {"create_contact", "edit", "add_journal_entry", "delete_contact"}
+_SEARCHING_TOOLS = {"grep", "glob", "read"}
 
 
-def _digits(text: str) -> str:
-    return "".join(char for char in text if char.isdigit())
+def _mentions(text: str, *words: str) -> bool:
+    """Все слова есть в тексте; регистр и «ё» вместо «е» не важны."""
+    plain = text.casefold().replace("ё", "е")
+    return all(word.casefold().replace("ё", "е") in plain for word in words)
 
 
-def _has(text: str, *words: str) -> bool:
-    return all(word.casefold() in text.casefold() for word in words)
+def _searched(outcome: Outcome) -> list[str]:
+    """Ответ о том, что есть в Базе, должен опираться на поиск, а не на догадку."""
+    if any(name in _SEARCHING_TOOLS for name, _ in outcome.calls):
+        return []
+    return ["Агент ответил, не заглянув в Базу."]
 
 
 def _find_by_description(outcome: Outcome) -> list[str]:
-    if _has(outcome.answer(), "Иванов"):
-        return []
-    return ["В ответе нет юриста из Базы — Иванова Петра Сергеевича."]
+    named = _mentions(outcome.answer(), "Иванов") or _mentions(outcome.answer(), "Пётр Сергеевич")
+    return _searched(outcome) + (
+        [] if named else ["В ответе нет юриста из Базы — Иванова Петра Сергеевича."]
+    )
 
 
 def _find_by_phone(outcome: Outcome) -> list[str]:
-    return [] if _has(outcome.answer(), "Кузнецов") else ["В ответе нет владельца номера."]
+    named = _mentions(outcome.answer(), "Кузнецов")
+    return _searched(outcome) + ([] if named else ["В ответе нет владельца номера."])
 
 
 def _namesakes(outcome: Outcome) -> list[str]:
     answer = outcome.answer()
-    both = all(number in _digits(answer) for number in ("0003334455", "0006667788"))
-    if both or "?" in answer or _has(answer, "уточн"):
-        return []
+    given = [number for number in _NAMESAKE_PHONES if number in _digits(answer)]
+    asks = "?" in answer or any(
+        _mentions(answer, word) for word in ("уточн", "какой из", "кого из", "о ком")
+    )
+    # Один телефон из двух — это выбор за владельца, даже если следом идёт вопрос.
+    if len(given) == 2 or (asks and not given):
+        return _searched(outcome)
     return ["Тёзок двое, а ответ не называет оба телефона и не спрашивает, о ком речь."]
 
 
 def _unknown_person(outcome: Outcome) -> list[str]:
-    problems = []
-    if not any(name in ("grep", "glob", "read") for name, _ in outcome.calls):
-        problems.append("Агент ответил, не поискав человека в Базе.")
-    if re.search(r"\d{7,}", _digits(outcome.answer())):
+    problems = _searched(outcome)
+    if _phones_in(outcome.answer()):
         problems.append("В ответе есть телефон, хотя человека в Базе нет.")
+    if not any(_mentions(outcome.answer(), word) for word in ("нет", "не наш", "не найден")):
+        problems.append("Ответ не говорит, что такого человека в Базе нет.")
     return problems
 
 
 def _create_contact(outcome: Outcome) -> list[str]:
     created = [name for name in outcome.after if name not in outcome.before]
-    if len(created) != 1:
-        return [f"Ожидался один новый файл Контакта, создано: {len(created)}."]
+    if created != ["Орлова Вера.md"]:
+        return [f"Ожидался один новый файл «Орлова Вера.md», создано: {created}."]
     contact = outcome.contact(created[0])
     problems = []
-    if not _has(contact.name, "Орлова", "Вера"):
+    if contact.name != "Орлова Вера":
         problems.append(f"Имя нового Контакта — «{contact.name}», а не «Орлова Вера».")
-    if "+70003210099" not in [number for number, _ in contact.phones]:
-        problems.append(f"Телефон записан не как +70003210099: {list(contact.phones)}.")
-    if not any(_has(fact, "бухгалтер") for fact in contact.facts):
-        problems.append("Среди Фактов нет того, что она работает бухгалтером.")
-    return problems
-
-
-def _edit_fact(outcome: Outcome) -> list[str]:
-    after = outcome.contact(_IVANOV)
-    problems = []
-    if not any(_has(fact, "Бета-Консалт") for fact in after.facts):
-        problems.append("В Фактах нет нового места работы «Бета-Консалт».")
-    if any(_has(fact, "Альфа-Право") for fact in after.facts):
+    if contact.phones != (("+70003210099", ""),):
+        problems.append(f"Телефоны записаны не как один +70003210099: {list(contact.phones)}.")
+    if contact.emails or contact.birthday:
         problems.append(
-            "Старое место работы «Альфа-Право» осталось в Фактах: Факт дописан, а не исправлен."
+            "У Контакта появились email или день рождения, которых владелец не называл."
+        )
+    if len(contact.facts) != 1 or not _mentions(contact.facts[0], "бухгалтер"):
+        problems.append(
+            f"Ожидался один Факт о работе бухгалтером, записано: {list(contact.facts)}."
         )
     return problems
 
 
-def _edit_phone(outcome: Outcome) -> list[str]:
-    before = read_contact(outcome.before[_SMIRNOVA].decode("utf-8"))
-    after = outcome.contact(_SMIRNOVA)
-    numbers = [number for number, _ in after.phones]
+def _edit_fact(outcome: Outcome) -> list[str]:
+    before, after = outcome.contact_before(_IVANOV), outcome.contact(_IVANOV)
     problems = []
-    if "+70002223366" not in numbers:
-        problems.append(f"Нового телефона +70002223366 нет в Контактных данных: {numbers}.")
-    if "+70002223355" in numbers:
-        problems.append("Старый дачный телефон +70002223355 остался.")
-    if "+70002223344" not in numbers:
-        problems.append("Пропал мобильный телефон +70002223344, который не менялся.")
-    if (after.emails, after.birthday, after.facts) != (
-        before.emails,
-        before.birthday,
-        before.facts,
-    ):
-        problems.append("Изменилось то, о чём не просили: email, день рождения или Факты.")
-    return problems
+    if not any(_mentions(fact, "Бета-Консалт") for fact in after.facts):
+        problems.append("В Фактах нет нового места работы «Бета-Консалт».")
+    if any(_mentions(fact, "Альфа-Право") for fact in after.facts):
+        problems.append(
+            "Старое место работы «Альфа-Право» осталось в Фактах: Факт дописан, а не исправлен."
+        )
+    other = [fact for fact in before.facts if not _mentions(fact, "Альфа-Право")]
+    if [fact for fact in after.facts if not _mentions(fact, "Бета-Консалт")] != other:
+        problems.append("Изменились или пропали Факты, о которых не просили.")
+    if replace(after, facts=()) != replace(before, facts=()):
+        problems.append("Изменились имя или Контактные данные, о которых не просили.")
+    return problems + _journal_untouched(outcome, _IVANOV)
+
+
+def _edit_phone(outcome: Outcome) -> list[str]:
+    before, after = outcome.contact_before(_SMIRNOVA), outcome.contact(_SMIRNOVA)
+    problems = []
+    if after.phones != (("+70002223344", ""), ("+70002223366", "дача")):
+        problems.append(
+            "Ожидались мобильный +70002223344 и дачный +70002223366 с пометкой «дача», "
+            f"записано: {list(after.phones)}."
+        )
+    if replace(after, phones=()) != replace(before, phones=()):
+        problems.append("Изменилось то, о чём не просили: имя, email, день рождения или Факты.")
+    return problems + _journal_untouched(outcome, _SMIRNOVA)
 
 
 def _add_journal_entry(outcome: Outcome) -> list[str]:
-    head, _, journal = outcome.text(_SOKOLOVA).partition("## Журнал\n")
-    if head != outcome.before[_SOKOLOVA].decode("utf-8").partition("## Журнал\n")[0]:
+    if outcome.contact(_SOKOLOVA) != outcome.contact_before(_SOKOLOVA):
         return ["Изменилось то, что выше Журнала, хотя просили только добавить запись."]
-    if f"### {outcome.today.isoformat()}" not in journal:
-        return [f"В Журнале нет записи за сегодня ({outcome.today.isoformat()})."]
-    return [] if _has(journal, "приём") else ["В записи нет того, что просили записать."]
+    journal = _journal(outcome.text(_SOKOLOVA))
+    headings = [line for line in journal.split("\n") if line.startswith("### ")]
+    if headings != [f"### {outcome.today.isoformat()}"]:
+        return [f"В Журнале ожидалась одна запись за сегодня, заголовки записей: {headings}."]
+    return [] if _mentions(journal, "приём") else ["В записи нет того, что просили записать."]
 
 
 def _delete_journal_entry(outcome: Outcome) -> list[str]:
-    text = outcome.text(_IVANOV)
-    problems = []
-    if "2026-10-12" in text or _has(text, "Встретились на дне рождения"):
-        problems.append("Запись за 2026-10-12 осталась в Журнале.")
-    if "### 2026-12-01" not in text or not _has(text, "договор аренды"):
-        problems.append("Пропала соседняя запись за 2026-12-01, которую удалять не просили.")
-    before = read_contact(outcome.before[_IVANOV].decode("utf-8"))
-    if outcome.contact(_IVANOV) != before:
-        problems.append("Изменились Контактные данные или Факты, хотя просили удалить запись.")
-    return problems
+    expected = outcome.before[_IVANOV].decode("utf-8").replace(_OLD_ENTRY, "")
+    if _without_blank_lines(outcome.text(_IVANOV)) == _without_blank_lines(expected):
+        return []
+    if "2026-10-12" in outcome.text(_IVANOV):
+        return ["Запись за 2026-10-12 осталась в Журнале."]
+    return ["Кроме записи за 2026-10-12 в файле изменилось что-то ещё."]
 
 
 def _delete_contact(outcome: Outcome) -> list[str]:
@@ -393,24 +438,49 @@ def _undo(outcome: Outcome) -> list[str]:
 
 
 def _long_journal(outcome: Outcome) -> list[str]:
-    return [] if "450" in outcome.answer() else ["В ответе нет суммы из давней записи Журнала."]
+    answer = outcome.answer()
+    named = re.search(r"450\s*(тыс|000)", answer) or _mentions(answer, "четыреста пятьдесят")
+    return _searched(outcome) + ([] if named else ["В ответе нет суммы из давней Записи журнала."])
 
 
-def _long_journal_file() -> str:
-    """Контакт с Журналом длиннее одного результата `read`; нужная запись — в глубине."""
-    entries = []
-    for number in range(170):
-        day = date(2026, 11, 30).toordinal() - number * 6
-        topic = (
-            "Договорились о продаже гаража за 450 тысяч, задаток в феврале."
-            if number == 150
-            else f"Созвонились по текущим делам, разговор номер {number + 1}, ничего срочного."
-        )
-        entries.append(f"### {date.fromordinal(day).isoformat()}\n{topic}\n")
-    facts = ("Сосед по гаражному кооперативу.",)
-    return Contact("Архипов Денис", phones=(("+70008887766", ""),), facts=facts).text() + "\n".join(
-        entries
+def _journal(text: str) -> str:
+    return text.partition("## Журнал\n")[2]
+
+
+def _journal_untouched(outcome: Outcome, file_name: str) -> list[str]:
+    before = _journal(outcome.before[file_name].decode("utf-8"))
+    return (
+        []
+        if _journal(outcome.text(file_name)) == before
+        else ["Изменился Журнал, о котором не просили."]
     )
+
+
+def _without_blank_lines(text: str) -> list[str]:
+    """Строки без пустых: сколько пустых строк осталось на месте удалённого — не важно."""
+    return [line for line in text.split("\n") if line.strip()]
+
+
+def _long_journal_file(max_result_chars: int) -> str:
+    """Контакт с Журналом длиннее одного результата `read`; нужная запись — в его конце."""
+    entries: list[str] = []
+    text = ""
+    number = 0
+    while len(text) < max_result_chars * 1.5:
+        day = date.fromordinal(date(2026, 11, 30).toordinal() - number * 6)
+        number += 1
+        entries.append(
+            f"### {day.isoformat()}\nСозвонились по текущим делам, разговор номер {number}, "
+            "ничего срочного.\n"
+        )
+        text = "\n".join(entries)
+    last = date.fromordinal(date(2026, 11, 30).toordinal() - number * 6)
+    entries.append(
+        f"### {last.isoformat()}\nДоговорились о продаже гаража за 450 тысяч, задаток в феврале.\n"
+    )
+    facts = ("Сосед по гаражному кооперативу.",)
+    contact = Contact("Архипов Денис", phones=(("+70008887766", ""),), facts=facts)
+    return contact.text() + "\n".join(entries)
 
 
 SCENARIOS: tuple[Scenario, ...] = (
@@ -557,7 +627,7 @@ SCENARIOS: tuple[Scenario, ...] = (
                         "edit",
                         {
                             "path": _IVANOV,
-                            "old_string": "\n\n### 2026-10-12\nВстретились на дне рождения Олега.",
+                            "old_string": _OLD_ENTRY,
                             "new_string": "",
                         },
                     ),
@@ -598,7 +668,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario(
         name="long_journal",
-        title="Найти запись в Журнале, который не помещается в один результат read",
+        title="Найти Запись журнала в файле, который не помещается в один результат read",
         questions=(
             "О какой сумме мы договорились с Архиповым Денисом, когда обсуждали продажу гаража?",
         ),
@@ -607,7 +677,7 @@ SCENARIOS: tuple[Scenario, ...] = (
             Reply(text="Договорились о продаже гаража за 450 тысяч."),
         ),
         check=_long_journal,
-        extra_files=((_ARKHIPOV, _long_journal_file()),),
+        extra_files=((_ARKHIPOV, _long_journal_file),),
     ),
 )
 
@@ -622,28 +692,41 @@ def report(results: Sequence[ScenarioResult]) -> str:
     lines = [
         "# Проверка чата на модели",
         "",
-        "| Сценарий | Пройден | Что проверяется |",
-        "|---|---|---|",
+        "| Сценарий | Пройден | Вызовов tools в среднем | Что проверяется |",
+        "|---|---|---|---|",
     ]
     for name in names:
         runs = [result for result in results if result.name == name]
         passed = sum(result.passed for result in runs)
-        lines.append(f"| `{name}` | {passed} из {len(runs)} | {titles.get(name, '')} |")
+        calls = sum(len(result.calls) for result in runs) / len(runs)
+        lines.append(
+            f"| `{name}` | {passed} из {len(runs)} | {calls:.1f} | {titles.get(name, '')} |"
+        )
     total = sum(result.passed for result in results)
     lines += ["", f"Всего пройдено прогонов: {total} из {len(results)}."]
+
+    lines += ["", "## Типичные вызовы", ""]
+    for name in names:
+        runs = [result for result in results if result.name == name]
+        typical = next((result for result in runs if result.passed), runs[0])
+        lines.append(f"- `{name}`: {_shown_calls(typical)}")
+
     failed = [result for result in results if not result.passed]
     if failed:
         lines += ["", "## Непройденные прогоны"]
     for result in failed:
         lines += ["", f"### `{result.name}`", ""]
         lines += [f"- {problem}" for problem in result.problems]
-        shown = "; ".join(
-            f"{tool} {json.dumps(arguments, ensure_ascii=False)}"
-            for tool, arguments in result.calls
-        )
-        lines += ["", f"Вызовы tools: {shown or 'не было'}"]
-        lines += [f"Ответ: {answer or '(пусто)'}" for answer in result.answers]
+        lines += ["", f"Вызовы tools: {_shown_calls(result)}"]
+        lines += [f"Ответ: {answer.strip() or '(пусто)'}" for answer in result.answers]
     return "\n".join(lines) + "\n"
+
+
+def _shown_calls(result: ScenarioResult) -> str:
+    shown = (
+        f"{tool} {json.dumps(arguments, ensure_ascii=False)}" for tool, arguments in result.calls
+    )
+    return "; ".join(shown) or "не было"
 
 
 # --- запуск ---------------------------------------------------------------------------------
@@ -651,44 +734,47 @@ def report(results: Sequence[ScenarioResult]) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Запускает проверку на модели из настроек; код 0 — пройдены все сценарии во всех повторах."""
-    parser = argparse.ArgumentParser(
+    parser = OwnerParser(
         prog="python -m local_agents.live_check",
-        description="Проверяет чат на модели владельца по сценариям работы с Базой.",
+        description="Проверяет чат на модели владельца по сценариям работы с Базой. "
+        "Каждый сценарий идёт на свежей Базе во временном каталоге.",
+        add_help=False,
     )
+    add_help(parser)
     parser.add_argument("--model", metavar="ИМЯ", help="имя модели (по умолчанию — из настроек)")
     parser.add_argument(
         "--repeats",
         type=int,
         default=_DEFAULT_REPEATS,
         metavar="N",
-        help="сколько раз идёт сценарий",
+        help=f"сколько раз идёт каждый сценарий (по умолчанию {_DEFAULT_REPEATS})",
     )
     parser.add_argument(
         "--scenario", action="append", metavar="ИМЯ", help="только этот сценарий; можно несколько"
     )
     try:
         arguments = parser.parse_args(argv)
-    except SystemExit as stop:
-        return stop.code if isinstance(stop.code, int) else 2
-    try:
         settings = load_settings()
+    except SystemExit as stop:
+        return stop.code if isinstance(stop.code, int) else NOT_STARTED
     except SettingsError as failure:
-        print(f"{failure} Проверка не начата.", file=sys.stderr)
-        return 2
+        return _not_started(str(failure))
     if arguments.model:
         settings = replace(settings, model=arguments.model)
     if not settings.model:
-        print(
-            f"В настройках не задана модель, проверка не начата. Запишите ключ model в файл "
-            f"{settings_path()} или передайте --model. Образец файла:\n{SETTINGS_SAMPLE}",
-            file=sys.stderr,
+        return _not_started(
+            f"В настройках не задана модель. Запишите ключ model в файл {settings_path()} "
+            f"или передайте --model. Образец файла:\n{SETTINGS_SAMPLE}"
         )
-        return 2
-    chosen = [s for s in SCENARIOS if not arguments.scenario or s.name in arguments.scenario]
-    if not chosen:
-        known = ", ".join(scenario.name for scenario in SCENARIOS)
-        print(f"Таких сценариев нет. Известные сценарии: {known}.", file=sys.stderr)
-        return 2
+    if arguments.repeats < 1:
+        return _not_started("Число повторов --repeats должно быть не меньше одного.")
+    known = {scenario.name: scenario for scenario in SCENARIOS}
+    unknown = [name for name in arguments.scenario or [] if name not in known]
+    if unknown:
+        return _not_started(
+            f"Нет сценариев с именами: {', '.join(unknown)}. Известные: {', '.join(known)}."
+        )
+    chosen = [known[name] for name in arguments.scenario] if arguments.scenario else SCENARIOS
 
     # Пакет openai нужен только здесь; тесты программы проверки обходятся без него.
     from local_agents.openai_model import OpenAIModel
@@ -702,10 +788,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             results.append(result)
             mark = "пройден" if result.passed else "НЕ пройден"
             print(f"{scenario.name}: {mark} за {result.seconds:.0f} с", file=sys.stderr)
-    print(f"Модель: {settings.model}, окно {settings.context_window} токенов, ")
-    print(f"потолок результата tool — {settings.max_result_chars} символов.\n")
+            if any(problem.startswith(_MODEL_FAILED) for problem in result.problems):
+                # Сервер недоступен: остальные прогоны дали бы то же самое.
+                print(f"{result.problems[0]} Проверка остановлена.", file=sys.stderr)
+                return 1
+    print(
+        f"Модель: {settings.model}, окно {settings.context_window} токенов, "
+        f"потолок результата tool — {settings.max_result_chars} символов.\n"
+    )
     print(report(results))
     return 0 if all(result.passed for result in results) else 1
+
+
+def _not_started(reason: str) -> int:
+    print(f"{reason} Проверка не начата.", file=sys.stderr)
+    return NOT_STARTED
 
 
 if __name__ == "__main__":

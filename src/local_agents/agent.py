@@ -17,7 +17,7 @@ from datetime import date
 from typing import Any, Protocol
 
 from local_agents.contacts import BASE_INSTRUCTIONS
-from local_agents.settings import CHARS_PER_TOKEN, DEFAULT_CONTEXT_WINDOW, output_tokens
+from local_agents.settings import DEFAULT_CONTEXT_WINDOW, output_tokens, token_chars
 from local_agents.toolkit import Toolbox, ToolError, parse_arguments
 
 # Третий подряд одинаковый вызов не выполняется, пятый останавливает ответ.
@@ -125,7 +125,7 @@ class Agent:
         self._on_tool = on_tool or _ignore
         self._on_notice = on_notice or _ignore
         # Сколько символов запроса помещается в окно, если оставить место на ответ модели.
-        self._budget = int((context_window - output_tokens(context_window)) * CHARS_PER_TOKEN)
+        self._budget = token_chars(context_window - output_tokens(context_window))
         # Переписка по вопросам: каждый список начинается с вопроса владельца.
         self._turns: list[list[dict[str, Any]]] = []
 

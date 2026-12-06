@@ -27,7 +27,7 @@ from local_agents.settings import (
 
 _PROGRAM = "contacts"
 # Коды завершения: команда не начата (неверный вызов или настройки) и команда не удалась.
-_NOT_STARTED = 2
+NOT_STARTED = 2
 _FAILED = 1
 _PROMPT = "> "
 
@@ -38,7 +38,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         arguments = _parser().parse_args(argv)
     except SystemExit as stop:
         # Так argparse кончает работу после справки (код 0) и после неверного вызова.
-        return stop.code if isinstance(stop.code, int) else _NOT_STARTED
+        return stop.code if isinstance(stop.code, int) else NOT_STARTED
     try:
         settings = load_settings()
         if arguments.base is not None:
@@ -46,7 +46,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             settings = settings.with_base(arguments.base)
     except SettingsError as failure:
         _warn(f"{failure} Команда не выполнена.")
-        return _NOT_STARTED
+        return NOT_STARTED
     return _COMMANDS[arguments.command](arguments, settings)
 
 
@@ -59,7 +59,7 @@ def _chat(_: argparse.Namespace, settings: Settings) -> int:
             f"В настройках не задана модель, чат не запущен. Запишите ключ model в файл "
             f"{settings_path()}. Образец файла:\n{SETTINGS_SAMPLE}"
         )
-        return _NOT_STARTED
+        return NOT_STARTED
     print("Спрашивайте. Выход — Ctrl+D.")
     run_chat(settings, OpenAIModel(settings), read_line=_read_line, write=_write)
     return 0
@@ -102,28 +102,28 @@ _COMMANDS = {"chat": _chat, "import": _import, "undo": _undo, "mcp": _mcp}
 # --- разбор аргументов ----------------------------------------------------------------------
 
 
-class _Parser(argparse.ArgumentParser):
+class OwnerParser(argparse.ArgumentParser):
     """Разбор аргументов, который о неверном вызове говорит по-русски."""
 
     def error(self, message: str) -> NoReturn:
         _warn(f"Команда вызвана неверно ({message}).")
         print(self.format_usage().replace("usage:", "Вызов:", 1), end="", file=sys.stderr)
         print(f"Справка: {self.prog} --help", file=sys.stderr)
-        raise SystemExit(_NOT_STARTED)
+        raise SystemExit(NOT_STARTED)
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = _Parser(
+    parser = OwnerParser(
         prog=_PROGRAM,
         description="Персональная база Контактов для локальных агентов.",
         add_help=False,
     )
-    _add_help(parser)
+    add_help(parser)
     commands = parser.add_subparsers(dest="command", required=True, title="команды")
 
     def command(name: str, summary: str, description: str) -> argparse.ArgumentParser:
         added = commands.add_parser(name, help=summary, description=description, add_help=False)
-        _add_help(added)
+        add_help(added)
         added.add_argument(
             "--base", metavar="КАТАЛОГ", help="каталог Базы (по умолчанию — из настроек)"
         )
@@ -158,7 +158,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_help(parser: argparse.ArgumentParser) -> None:
+def add_help(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-h", "--help", action="help", help="показать эту справку и выйти")
 
 

@@ -687,8 +687,7 @@ _ENTRY_PARAMETERS = {
         "date": {
             "type": "string",
             "description": (
-                "Day the talk or event took place, as YYYY-MM-DD; leave it out for today. "
-                "A date mentioned in the text (a planned meeting, a deadline) is not it."
+                "Day the talk or event took place, as YYYY-MM-DD; leave it out for today."
             ),
         },
     },

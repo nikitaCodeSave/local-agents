@@ -34,6 +34,11 @@ def output_tokens(context_window: int) -> int:
     return context_window // _WINDOW_PARTS
 
 
+def token_chars(tokens: int) -> int:
+    """Сколько символов текста помещается в столько токенов."""
+    return int(tokens * CHARS_PER_TOKEN)
+
+
 class SettingsError(Exception):
     """Файл настроек не читается или в нём ошибка; текст адресован владельцу."""
 
@@ -55,7 +60,7 @@ class Settings:
     @property
     def max_result_chars(self) -> int:
         """Потолок одного результата tool, в символах."""
-        return int(output_tokens(self.context_window) * CHARS_PER_TOKEN)
+        return token_chars(output_tokens(self.context_window))
 
     def with_base(self, base: str) -> Settings:
         """Те же настройки с другим каталогом Базы; `~` раскрывается."""

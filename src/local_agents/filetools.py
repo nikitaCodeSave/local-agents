@@ -148,7 +148,7 @@ class _Files:
                 "".join(shown),
                 f"[lines {first}-{index} of {total}: the file is longer than one result and "
                 f"the rest is NOT shown. To find something in it, call grep with path set to "
-                f"this file; to read on, call read with offset={index + 1}]",
+                f"this file; to read on, continue with offset={index + 1}]",
             )
         # Одна строка длиннее потолка: показываем её начало и идём дальше.
         cut = lines[index].rstrip("\n")[: max(self.max_chars - 1, 0)]
@@ -192,9 +192,10 @@ class _Files:
         matches = self._search(files, regexes)
         if not matches:
             # Фраза из нескольких слов не находится, если в файле слова стоят иначе.
+            words = [word for word in pattern.split() if any(char.isalpha() for char in word)]
             advice = (
                 " Try one word of it: in the files the words may go in another order."
-                if len(pattern.split()) > 1
+                if len(words) > 1
                 else ""
             )
             return f"No matches found for {pattern!r}.{advice}"
