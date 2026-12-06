@@ -535,3 +535,77 @@ def test_create_contact_rejects_birthday_without_year_that_is_not_in_calendar(ro
 
     assert result.is_error
     assert "--13-01" in result.text
+
+
+# --- найдено ревью тикета #24 ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--help"], ["chat", "--help"], ["import", "--help"], ["undo", "--help"], ["mcp", "--help"]],
+    ids=["program", "chat", "import", "undo", "mcp"],
+)
+def test_help_survives_a_percent_sign_in_the_project_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    """Путь в справке — не шаблон: argparse подставляет в текст справки через `%`."""
+    from local_agents.cli import main
+
+    project = tmp_path / "100%done" / "%(prog)s"
+    monkeypatch.setenv("LOCAL_AGENTS_PROJECT", str(project))
+
+    code = main(argv)
+
+    assert code == 0
+    assert str(project / "config.toml") in "".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize("base", [".", "data", "..", "data/..", "data/import"])
+def test_base_from_settings_that_holds_the_settings_or_the_exports_is_refused(
+    project: Path, base: str
+) -> None:
+    """База в самом Каталоге проекта затянула бы в свою Историю настройки, Выгрузки и код."""
+    from local_agents.settings import SettingsError, load_settings
+
+    (project / "config.toml").write_text(f'base = "{base}"\n', encoding="utf-8")
+
+    with pytest.raises(SettingsError) as refusal:
+        load_settings()
+
+    assert str(project / "config.toml") in str(refusal.value)
+    assert "base" in str(refusal.value)
+    assert "data/base" in str(refusal.value)
+
+
+@pytest.mark.parametrize("base", ["data/base", "people", "data/contacts", "data/import-old"])
+def test_base_next_to_the_exports_is_accepted(project: Path, base: str) -> None:
+    from local_agents.settings import load_settings
+
+    (project / "config.toml").write_text(f'base = "{base}"\n', encoding="utf-8")
+
+    assert load_settings().base == project / base
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="в системе нет git")
+def test_command_refuses_the_project_directory_as_the_base(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--base` на сам Каталог проекта: его git — история кода, а не История Базы."""
+    from local_agents.cli import main
+
+    (project / "data" / "import").mkdir(parents=True)
+    (project / "data" / "import" / "a.vcf").write_bytes(card("N:;Мама;;;"))
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+
+    code = main(["import", "--base", str(project)])
+
+    assert code == 2
+    assert "Команда не выполнена" in capsys.readouterr().err
+    assert not list(project.glob("*.md"))
+    log = subprocess.run(
+        ["git", "-C", str(project), "log", "--oneline"], capture_output=True, text=True
+    )
+    assert log.stdout == ""

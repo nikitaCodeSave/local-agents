@@ -19,12 +19,11 @@ from local_agents.history import History, HistoryError
 from local_agents.importer import ImportFailure, import_vcards
 from local_agents.openai_model import OpenAIModel
 from local_agents.settings import (
-    SETTINGS_EXAMPLE,
-    SETTINGS_SAMPLE,
     Settings,
     SettingsError,
     imports_dir,
     load_settings,
+    sample_hint,
     settings_path,
 )
 
@@ -39,7 +38,7 @@ _EXPORT_SUFFIX = ".vcf"
 def main(argv: Sequence[str] | None = None) -> int:
     """Разбирает аргументы и выполняет команду; возвращает код завершения."""
     try:
-        # Справка называет файл настроек и каталог выгрузок, поэтому каталог проекта нужен
+        # Справка называет файл настроек и каталог Выгрузок, поэтому Каталог проекта нужен
         # уже разбору аргументов.
         arguments = _parser().parse_args(argv)
         settings = load_settings()
@@ -62,8 +61,7 @@ def _chat(_: argparse.Namespace, settings: Settings) -> int:
     if not settings.model:
         _warn(
             f"В настройках не задана модель, чат не запущен. Запишите ключ model в файл "
-            f"{settings_path()}; его образец — {SETTINGS_EXAMPLE} в каталоге проекта:\n"
-            f"{SETTINGS_SAMPLE}"
+            f"{settings_path()}. {sample_hint()}"
         )
         return NOT_STARTED
     print("Спрашивайте. Выход — Ctrl+D.")
@@ -73,10 +71,10 @@ def _chat(_: argparse.Namespace, settings: Settings) -> int:
 
 def _import(arguments: argparse.Namespace, settings: Settings) -> int:
     try:
-        files = arguments.files or _exports()
+        files = arguments.files or _exports_from_imports_dir()
     except OSError as error:
         _warn(
-            f"Каталог выгрузок {imports_dir()} не читается: {error}. Импорт не начат. "
+            f"Каталог Выгрузок {imports_dir()} не читается: {error}. Импорт не начат. "
             "Проверьте, что это каталог и что к нему есть доступ, или назовите файлы в команде."
         )
         return NOT_STARTED
@@ -96,8 +94,8 @@ def _import(arguments: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-def _exports() -> list[Path]:
-    """Выгрузки из каталога проекта, по именам; каталог создаётся, чтобы было куда их класть."""
+def _exports_from_imports_dir() -> list[Path]:
+    """Выгрузки из Каталога проекта, по именам; каталог создаётся, чтобы было куда их класть."""
     directory = imports_dir()
     directory.mkdir(parents=True, exist_ok=True)
     return sorted(
@@ -147,7 +145,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = OwnerParser(
         prog=_PROGRAM,
         description="Персональная база Контактов для локальных агентов. "
-        f"Настройки — в файле {settings_path()}.",
+        f"Настройки — в файле {_in_help(settings_path())}. "
+        "Справка по команде: %(prog)s КОМАНДА --help.",
         add_help=False,
     )
     add_help(parser)
@@ -159,7 +158,7 @@ def _parser() -> argparse.ArgumentParser:
         added.add_argument(
             "--base",
             metavar="КАТАЛОГ",
-            help=f"каталог Базы (по умолчанию — из файла настроек {settings_path()})",
+            help=f"каталог Базы (по умолчанию — из файла настроек {_in_help(settings_path())})",
         )
         return added
 
@@ -167,20 +166,20 @@ def _parser() -> argparse.ArgumentParser:
         "chat",
         "поговорить с агентом, который работает с Базой",
         "Запускает чат с локальной моделью. Агент находит Контакты, заводит и правит их, "
-        f"добавляет Записи журнала. Адрес и имя модели — в файле {settings_path()}.",
+        "добавляет Записи журнала. Адрес и имя модели — в файле настроек.",
     )
     command(
         "import",
-        "перенести контакты из выгрузок телефона (.vcf) в Базу",
-        "Создаёт в Базе Контакты из выгрузок vCard. Контакты, которые уже есть в Базе, "
+        "перенести контакты из Выгрузок телефона (.vcf) в Базу",
+        "Создаёт в Базе Контакты из Выгрузок vCard. Контакты, которые уже есть в Базе, "
         "не меняются, поэтому команду можно запускать повторно. Импорт отменяется "
         f"командой {_PROGRAM} undo.",
     ).add_argument(
         "files",
         nargs="*",
         metavar="ФАЙЛ",
-        help=f"файл выгрузки {_EXPORT_SUFFIX}; без файлов — все выгрузки из каталога "
-        f"{imports_dir()}",
+        help=f"Выгрузка {_EXPORT_SUFFIX}; без файлов — все Выгрузки из каталога "
+        f"{_in_help(imports_dir())}",
     )
     command(
         "undo",
@@ -196,6 +195,11 @@ def _parser() -> argparse.ArgumentParser:
         "написано в README.",
     )
     return parser
+
+
+def _in_help(path: Path) -> str:
+    """Путь для текста справки: argparse подставляет в него значения через `%`."""
+    return str(path).replace("%", "%%")
 
 
 def add_help(parser: argparse.ArgumentParser) -> None:
