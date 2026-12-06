@@ -5,7 +5,8 @@
 записывает запросы и отдаёт заранее заданные события. База — настоящая, во временном каталоге,
 с настоящими `contact_tools` и Историей. Тексты для владельца проверяются по фактам (текст ответа
 модели, аргумент вызова, кириллица), а не по формулировкам. Каждый тест работает только внутри
-`tmp_path` и не видит ни настроек git разработчика, ни его домашнего каталога.
+`tmp_path` и не видит настроек git разработчика; каталог проекта (`LOCAL_AGENTS_PROJECT`) и
+домашний каталог подменены временными в `tests/conftest.py` (тикет #24).
 """
 
 from __future__ import annotations
@@ -322,16 +323,13 @@ def git_settings(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
 
 
 @pytest.fixture(autouse=True)
-def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Подменённый домашний каталог: настоящих `~/contacts` и `~/.config` чат не видит."""
-    directory = tmp_path / "home"
-    directory.mkdir()
-    monkeypatch.setenv("HOME", str(directory))
-    monkeypatch.setenv("USERPROFILE", str(directory))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    # Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+def current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Текущий каталог — временный и не каталог проекта.
+
+    Относительный путь (например, нераскрытый `~`) тоже остаётся во временном каталоге.
+    """
     monkeypatch.chdir(tmp_path)
-    return directory
+    return tmp_path
 
 
 @pytest.fixture

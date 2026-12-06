@@ -185,15 +185,16 @@ def test_long_journal_does_not_fit_one_read_whatever_the_window(window: int) -> 
     ids=["no_repeats", "negative_repeats", "unknown_scenario"],
 )
 def test_main_refuses_a_run_that_would_check_nothing(
-    isolation: Path, arguments: list[str], capsys: pytest.CaptureFixture[str]
+    project: Path, arguments: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Ноль повторов или опечатка в имени сценария — не «всё пройдено»."""
-    config = isolation / ".config" / "local-agents"
-    config.mkdir(parents=True)
-    (config / "config.toml").write_text('model = "test-model"\n', encoding="utf-8")
+    (project / "config.toml").write_text('model = "test-model"\n', encoding="utf-8")
 
     assert main(arguments) == 2
-    assert "Проверка не начата" in capsys.readouterr().err
+    refusal = capsys.readouterr().err
+    assert "Проверка не начата" in refusal
+    # Отказ — из-за повторов или имени сценария, а не из-за модели, которой нет в настройках.
+    assert "не задана модель" not in refusal
 
 
 def test_main_reports_a_wrong_option_in_russian(capsys: pytest.CaptureFixture[str]) -> None:
