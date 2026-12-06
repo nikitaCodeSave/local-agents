@@ -125,7 +125,7 @@ class Agent:
         self._on_tool = on_tool or _ignore
         self._on_notice = on_notice or _ignore
         # Сколько символов запроса помещается в окно, если оставить место на ответ модели.
-        self._budget = (context_window - output_tokens(context_window)) * CHARS_PER_TOKEN
+        self._budget = int((context_window - output_tokens(context_window)) * CHARS_PER_TOKEN)
         # Переписка по вопросам: каждый список начинается с вопроса владельца.
         self._turns: list[list[dict[str, Any]]] = []
 

@@ -42,7 +42,6 @@ from local_agents.history import History, HistoryError
 from local_agents.importer import import_vcards
 from local_agents.sample_vcards import sample_exports
 from local_agents.settings import (
-    CHARS_PER_TOKEN,
     SETTINGS_SAMPLE,
     Settings,
     SettingsError,
@@ -705,7 +704,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mark = "пройден" if result.passed else "НЕ пройден"
             print(f"{scenario.name}: {mark} за {result.seconds:.0f} с", file=sys.stderr)
     print(f"Модель: {settings.model}, окно {settings.context_window} токенов, ")
-    print(f"оценка размера — {CHARS_PER_TOKEN} символа на токен.\n")
+    print(f"потолок результата tool — {settings.max_result_chars} символов.\n")
     print(report(results))
     return 0 if all(result.passed for result in results) else 1
 
