@@ -1,4 +1,4 @@
-"""Приёмочные тесты цикла агента (`local_agents.agent`) — тикет #13.
+"""Приёмочные тесты цикла агента (`local_agents.agent`) — тикет #13; бюджет запроса — из #15.
 
 Цикл проверяется на подставной модели, без сети и без терминала: что получила модель в каждом
 запросе, какие tools вызваны и в каком порядке, что пришло в `on_text`, `on_tool`, `on_notice`
@@ -39,9 +39,15 @@ SECOND_QUESTION = "А кто из них живёт в Казани?"
 FAIL_TEXT = "The record was not found. Call lookup with another key."
 CRASH_TEXT = "disk is on fire"
 
-# Маленькое окно для тестов вытеснения: в запрос помещается 5376 символов, из них около 900
-# занимают схемы реестра теста.
-SMALL_WINDOW = 2048
+# Сколько символов приходится на токен — замер тикета #15. Записано числом, а не взято из
+# `local_agents.settings`: бюджет в тестах не зависит от того, что стоит в коде.
+CHARS_PER_TOKEN = 2.3
+
+# Маленькое окно для тестов вытеснения: в запрос помещается 5372 символа, из них около 900
+# занимают схемы реестра теста. Окно не делится на 8, а произведение не целое —
+# `(2669 - 333) * 2.3 == 5372.8`: бюджет с другим порядком действий или с округлением вместо
+# отбрасывания дробной части от этого отличается.
+SMALL_WINDOW = 2669
 DEFAULT_MAX_STEPS = 20
 
 # Ответ модели в сценарии: события по порядку; исключение на месте события бросается, когда до
@@ -288,8 +294,8 @@ SLACK = 300
 
 
 def budget(window: int) -> int:
-    """Сколько символов запроса помещается в окно — формула из тикета."""
-    return (window - window // 8) * 3
+    """Сколько символов запроса помещается в окно — формула из тикета #15."""
+    return int((window - window // 8) * CHARS_PER_TOKEN)
 
 
 def size(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
@@ -1155,7 +1161,8 @@ def test_two_big_results_do_not_fit_the_small_window() -> None:
     big, half = big_text("альфа", BIG), big_text("альфа", HALF)
     one = fetching("call-0", "альфа", BIG)
 
-    assert limit == 5376
+    assert limit == 5372
+    assert budget(32768) == 65945
     # В размер запроса входят схемы реестра и вызовы, а не только содержимое сообщений.
     schemas = len(json.dumps(make_toolbox(Probe()).schemas(), ensure_ascii=False))
     assert planned() == schemas + len(SYSTEM)
@@ -1467,6 +1474,34 @@ def test_oldest_questions_are_removed_with_their_answers_when_there_is_nothing_t
     assert all(answers[0].split("\n")[0] not in text for text in texts)
     # Последний из прежних вопросов помещается и остаётся со своим ответом.
     assert texts[-3:] == [questions[2], answers[2], questions[3]]
+
+
+@pytest.mark.parametrize("excess", [0, 1], ids=["exactly_the_budget", "one_char_over"])
+def test_request_of_exactly_the_budget_is_whole_and_one_char_more_is_not(excess: int) -> None:
+    """Граница бюджета: запрос ровно в бюджет не тронут, на символ больше — уже не помещается."""
+    earlier = "Вопрос, заданный раньше?"
+    limit = budget(SMALL_WINDOW)
+    length = limit + excess - planned(earlier, QUESTION)
+    said = big_text("сказано", length // 40 + 1)[:length]
+    assert len(said) == length
+    model = FakeModel(answer(said), answer("Готово."))
+    agent = make_agent(model, Probe(), context_window=SMALL_WINDOW)
+    assert planned(earlier, said, QUESTION) == limit + excess
+
+    agent.ask(earlier)
+    agent.ask(QUESTION)
+
+    assert len(model.requests) == 2
+    request = model.requests[1]
+    assert model.tools[1] == make_toolbox(Probe()).schemas()
+    texts = [content(message) for message in request]
+    if excess == 0:
+        assert size(request, model.tools[1]) == limit
+        assert texts == [SYSTEM, earlier, said, QUESTION]
+    else:
+        # Пометить нечего: прежний вопрос убран вместе с ответом, текущий остался.
+        assert_request_fits(model, 1, question=QUESTION, originals={})
+        assert texts == [SYSTEM, QUESTION]
 
 
 def test_oldest_questions_are_removed_with_their_calls_when_marks_are_not_enough() -> None:

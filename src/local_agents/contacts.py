@@ -72,14 +72,21 @@ BASE_INSTRUCTIONS = """\
 заголовком «### ГГГГ-ММ-ДД», новые записи сверху.
 
 Действия:
-- Найти Контакт: grep ищет по тексту внутри файлов (имя, слово из Фактов, телефон — десять \
-цифр номера подряд, без кода и пробелов), glob — по имени файла.
-- Прочитать Контакт: read. Перед правкой прочитай файл.
+- Найти Контакт: grep ищет по тексту внутри файлов, glob — по имени файла. Имена в Базе \
+записаны как «Фамилия Имя Отчество», а владелец может назвать их в другом порядке, поэтому ищи \
+по одному слову — фамилии или имени, а не по всей фразе. Телефон ищи по последним семи цифрам \
+подряд, без пробелов и дефисов. Не нашлось — попробуй другое слово, прежде чем отвечать «нет». \
+Нашлось несколько файлов с одним именем — это тёзки, разные люди: прочитай каждый и скажи \
+владельцу про всех.
+- Прочитать Контакт: read. Перед правкой прочитай файл. Длинный файл read показывает не \
+целиком — об этом говорит последняя строка результата в квадратных скобках. Пока файл показан \
+не весь, не говори, что в нём чего-то нет: найди нужное слово через grep с path этого файла.
 - Завести Контакт: create_contact. Сначала убедись поиском, что такого Контакта ещё нет. \
 Телефон передавай так, как его назвал владелец, цифра в цифру: к единому виду его приведёт tool.
 - Изменить Факты, Контактные данные или имя в заголовке: edit, замена точного фрагмента.
-- Добавить Запись журнала: add_journal_entry. Удалить неактуальную запись: edit с пустым \
-new_string.
+- Добавить Запись журнала: add_journal_entry. Дата записи — день, когда это случилось или \
+было сказано, обычно сегодня; дату будущей встречи или срока оставляй в тексте записи. \
+Удалить неактуальную запись: edit с пустым new_string.
 - Удалить Контакт целиком: delete_contact.
 """
 
@@ -319,7 +326,9 @@ class _Contacts:
                 f"{file_name} cannot be created: {error.strerror or error}. "
                 "Try a shorter name without special characters."
             ) from None
-        return f"Created {file_name}."
+        # Телефоны — в том виде, в каком они записаны: модель перескажет их владельцу.
+        stored = ", ".join(number for number, _ in contact.phones)
+        return f"Created {file_name}." + (f" Phones are stored as: {stored}." if stored else "")
 
     def add_entry(self, path: str, text: str, date: str = "") -> str:
         target = self._contact_file(path, add_extension=True)
@@ -335,9 +344,17 @@ class _Contacts:
                 f"{rel}. The file is unchanged. An entry is plain text: remove the leading "
                 "'#' from that line and try again."
             )
-        day = _given_date(date) if date.strip() else self.today()
+        today = self.today()
+        day = _given_date(date) if date.strip() else today
         if day is None:
             raise ToolError(f"date {date!r} is not a calendar date. Pass it as YYYY-MM-DD.")
+        if day > today:
+            # Журнал — о том, что уже было; будущая дата — это дата из текста записи.
+            raise ToolError(
+                f"date {date!r} is in the future (today is {today.isoformat()}). A journal "
+                "entry records what already happened: leave date out to use today and keep "
+                "the planned date in the text."
+            )
 
         new_text = _with_entry(self.root.read_text(target), rel, day, body)
         self.root.write_text(target, new_text)
@@ -669,7 +686,9 @@ _ENTRY_PARAMETERS = {
         "text": {"type": "string", "description": "Text of the entry, without the date."},
         "date": {
             "type": "string",
-            "description": "Date of the entry as YYYY-MM-DD. Default: today.",
+            "description": (
+                "Day the talk or event took place, as YYYY-MM-DD; leave it out for today."
+            ),
         },
     },
     "required": ["path", "text"],

@@ -16,8 +16,10 @@ DEFAULT_CONTEXT_WINDOW = 32768
 _MIN_CONTEXT_WINDOW = 1024
 # На столько частей делится окно: одна часть — потолок ответа модели и результата tool (issue #4).
 _WINDOW_PARTS = 8
-# Грубая оценка: точного счётчика токенов у OpenAI-совместимого API нет.
-CHARS_PER_TOKEN = 3
+# Сколько символов приходится на токен. Точного счётчика у OpenAI-совместимого API нет; число
+# замерено на модели владельца (issue #15) по самому плотному тексту — результатам tools:
+# файлы Базы дают 2,3–2,4, системные инструкции — 2,9, схемы tools — 3,5.
+CHARS_PER_TOKEN = 2.3
 
 SETTINGS_SAMPLE = f"""\
 endpoint = "{DEFAULT_ENDPOINT}"
@@ -30,6 +32,11 @@ base = "~/contacts"
 def output_tokens(context_window: int) -> int:
     """Часть окна, оставленная на один ответ модели, в токенах."""
     return context_window // _WINDOW_PARTS
+
+
+def token_chars(tokens: int) -> int:
+    """Сколько символов текста помещается в столько токенов."""
+    return int(tokens * CHARS_PER_TOKEN)
 
 
 class SettingsError(Exception):
@@ -53,7 +60,7 @@ class Settings:
     @property
     def max_result_chars(self) -> int:
         """Потолок одного результата tool, в символах."""
-        return output_tokens(self.context_window) * CHARS_PER_TOKEN
+        return token_chars(output_tokens(self.context_window))
 
     def with_base(self, base: str) -> Settings:
         """Те же настройки с другим каталогом Базы; `~` раскрывается."""

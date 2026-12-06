@@ -152,15 +152,33 @@ def test_two_calls_that_the_server_does_not_number_stay_two_calls(index: int | N
 
 
 def test_empty_reply_is_reported_to_the_owner_and_is_not_stored_empty(tmp_path: Path) -> None:
-    """Модель ничего не ответила: владелец узнаёт об этом, а пустое сообщение серверу не уходит."""
-    model = ScriptedModel([Finish("stop")], [TextDelta("Никто."), Finish("stop")])
+    """Модель молчит и после переспросов: владелец узнаёт, пустых сообщений в запросах нет."""
+    silence: list[ModelEvent] = [Finish("stop")]
+    model = ScriptedModel(silence, silence, silence, [TextDelta("Никто."), Finish("stop")])
 
     output = chat_output(tmp_path, model, "первый вопрос", "второй вопрос")
 
     assert "ничего не ответила" in output
-    said = [m["content"] for m in model.requests[1] if m["role"] == "assistant"]
-    assert len(said) == 1
-    assert said[0].strip() != ""
+    assert "Никто." in output
+    assert len(model.requests) == 4
+    assert all(str(message["content"]).strip() for message in model.requests[3])
+
+
+def test_empty_reply_is_asked_again_and_the_answer_reaches_the_owner(tmp_path: Path) -> None:
+    """Сервер принял конец ответа за рассуждения: цикл переспрашивает, владелец получает ответ."""
+    model = ScriptedModel(
+        [ToolCall("call-1", "create_contact", '{"name": "Орлова Вера"}'), Finish("tool_calls")],
+        [Finish("stop")],
+        [TextDelta("Контакт заведён."), Finish("stop")],
+    )
+
+    output = chat_output(tmp_path, model, "заведи контакт Орлова Вера")
+
+    assert "Контакт заведён." in output
+    assert "не написала" not in output
+    assert "ничего не ответила" not in output
+    roles = [message["role"] for message in model.requests[2]]
+    assert roles == ["system", "user", "assistant", "tool", "assistant", "user"]
 
 
 def test_cut_off_call_without_text_does_not_leave_two_owner_messages_in_a_row() -> None:
@@ -202,6 +220,8 @@ def test_empty_reply_after_executed_calls_does_not_ask_to_repeat_the_question(
     """Модель выполнила действие и промолчала: повтор вопроса сделал бы действие второй раз."""
     model = ScriptedModel(
         [ToolCall("call-1", "create_contact", '{"name": "Орлова Вера"}'), Finish("tool_calls")],
+        [Finish("stop")],
+        [Finish("stop")],
         [Finish("stop")],
     )
 

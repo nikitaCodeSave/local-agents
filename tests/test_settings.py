@@ -1,4 +1,4 @@
-"""Приёмочные тесты настроек (`local_agents.settings`) — тикет #13.
+"""Приёмочные тесты настроек (`local_agents.settings`) — тикет #13; числа потолков — из #15.
 
 Настройки читаются так, как их читают команды: `load_settings()` и `settings_path()`. Домашний
 каталог подменён, `XDG_CONFIG_HOME` убран: настоящий `~/.config/local-agents/config.toml` тесты
@@ -13,7 +13,13 @@ from pathlib import Path
 
 import pytest
 
-from local_agents.settings import Settings, SettingsError, load_settings, settings_path
+from local_agents.settings import (
+    CHARS_PER_TOKEN,
+    Settings,
+    SettingsError,
+    load_settings,
+    settings_path,
+)
 
 CYRILLIC = re.compile("[а-яё]", re.IGNORECASE)
 
@@ -38,14 +44,19 @@ SINGLE_KEYS: dict[str, tuple[str, object]] = {
     "api_key": ('api_key = "secret-key"', "secret-key"),
 }
 
-# Окно -> (потолок ответа модели в токенах, потолок выдачи tool в символах). Для 1030 порядок
-# действий важен: `1030 // 8 * 3 == 384`, а `1030 * 3 // 8 == 386`.
+# Окно -> (потолок ответа модели в токенах, потолок выдачи tool в символах). Потолок выдачи —
+# `int(окно // 8 * 2.3)`, буквально по тикету #15; 2.3 записано в тестах числом, а не взято из
+# `local_agents.settings`: ожидания не зависят от того, что стоит в коде.
+# Для 1030 важен порядок действий: `int(1030 // 8 * 2.3) == 294`, а `int(1030 * 2.3) // 8 == 296`.
+# Для 1360 важно, что формула считается так, как её считает Python: `170 * 2.3` — это
+# `390.99999999999994`, а не 391.
 LIMITS = [
-    (32768, 4096, 12288),
-    (131072, 16384, 49152),
-    (10000, 1250, 3750),
-    (1030, 128, 384),
-    (1024, 128, 384),
+    (32768, 4096, 9420),
+    (131072, 16384, 37683),
+    (10000, 1250, 2875),
+    (1360, 170, 390),
+    (1030, 128, 294),
+    (1024, 128, 294),
 ]
 
 # Файлы, которые не разбираются как TOML.
@@ -245,6 +256,10 @@ def test_tilde_in_base_is_expanded_to_home(
 # --- потолки -----------------------------------------------------------------------------------
 
 
+def test_chars_per_token_is_2_3() -> None:
+    assert CHARS_PER_TOKEN == 2.3
+
+
 @pytest.mark.parametrize(("window", "output_tokens", "result_chars"), LIMITS)
 def test_limits_are_one_eighth_of_the_window(
     window: int, output_tokens: int, result_chars: int
@@ -252,7 +267,9 @@ def test_limits_are_one_eighth_of_the_window(
     settings = Settings(context_window=window)
 
     assert settings.max_output_tokens == window // 8 == output_tokens
-    assert settings.max_result_chars == window // 8 * 3 == result_chars
+    assert settings.max_result_chars == int(window // 8 * 2.3) == result_chars
+    # Потолок — целое число символов и там, где произведение вышло без дробной части.
+    assert isinstance(settings.max_result_chars, int)
 
 
 @pytest.mark.parametrize(("window", "output_tokens", "result_chars"), LIMITS)
@@ -266,11 +283,12 @@ def test_limits_follow_the_window_from_the_file(
     assert settings.max_result_chars == result_chars
 
 
-def test_default_limits_are_4096_tokens_and_12288_chars(path: Path) -> None:
+def test_default_limits_are_4096_tokens_and_9420_chars(path: Path) -> None:
     settings = load_settings(path)
 
+    assert settings.context_window == 32768
     assert settings.max_output_tokens == 4096
-    assert settings.max_result_chars == 12288
+    assert settings.max_result_chars == 9420
 
 
 # --- ошибки ------------------------------------------------------------------------------------

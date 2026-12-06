@@ -257,3 +257,55 @@ def test_delete_contact_checks_dot_names_in_given_path(root: Path, path: str) ->
     assert result.is_error
     assert (root / "люди" / "x.md").exists()
     assert (root / "x.md").exists()
+
+
+def test_create_contact_result_names_phones_as_they_are_stored(root: Path) -> None:
+    """Модель пересказывает владельцу результат: в нём телефон должен быть таким, как в файле."""
+    result = box(root).call(
+        "create_contact",
+        {"name": NAME, "phones": ["8 (916) 123-45-67", "рабочий: 8 495 765 43 21"]},
+    )
+
+    assert not result.is_error
+    assert "+79161234567" in result.text
+    assert "+74957654321" in result.text
+
+
+def test_add_journal_entry_refuses_date_in_the_future(root: Path) -> None:
+    """Журнал — о том, что уже было: будущая дата — это дата из текста записи, а не её дата."""
+    file = write(root / "Иванов Пётр.md", SKELETON)
+
+    result = box(root).call(
+        "add_journal_entry",
+        {"path": "Иванов Пётр.md", "text": "Записалась на приём во вторник.", "date": "2026-12-08"},
+    )
+
+    assert result.is_error
+    assert "2026-12-08" in result.text
+    assert "2026-12-05" in result.text
+    assert file.read_text(encoding="utf-8") == SKELETON
+
+
+def test_add_journal_entry_accepts_today_given_as_date(root: Path) -> None:
+    file = write(root / "Иванов Пётр.md", SKELETON)
+
+    result = box(root).call(
+        "add_journal_entry",
+        {"path": "Иванов Пётр.md", "text": "Созвонились.", "date": "2026-12-05"},
+    )
+
+    assert not result.is_error
+    assert "### 2026-12-05\nСозвонились.\n" in file.read_text(encoding="utf-8")
+
+
+def test_grep_without_matches_for_a_phrase_advises_one_word(root: Path) -> None:
+    """В Базе «Кузнецов Олег», владелец говорит «Олег Кузнецов»: фразой это не найти."""
+    write(root / "Кузнецов Олег.md", SKELETON.replace("Иванов Пётр", "Кузнецов Олег"))
+    tools = box(root)
+
+    phrase = tools.call("grep", {"pattern": "Олег Кузнецов"})
+    word = tools.call("grep", {"pattern": "Сидоров"})
+
+    assert not phrase.is_error
+    assert "one word" in phrase.text
+    assert "one word" not in word.text
