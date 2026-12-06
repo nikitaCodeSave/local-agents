@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import tomllib
 from dataclasses import dataclass, field, fields, replace
@@ -121,9 +120,7 @@ def check_window(settings: Settings, system: str, tools: list[dict[str, Any]]) -
     needed = len(system) + len(json.dumps(tools, ensure_ascii=False)) + settings.max_result_chars
     if needed <= token_chars(settings.context_window - settings.max_output_tokens):
         return
-    enough = settings.max_output_tokens + math.ceil(needed / CHARS_PER_TOKEN)
-    while token_chars(enough - settings.max_output_tokens) < needed:
-        enough += 1  # деление на дробное число символов в токене могло округлиться вниз
+    enough = settings.max_output_tokens + _tokens_for(needed)
     raise SettingsError(
         f"Окно модели мало для чата: context_window = {settings.context_window} токенов, "
         f"а с потолком ответа {settings.max_output_tokens} токенов и потолком результата tool "
@@ -132,6 +129,16 @@ def check_window(settings: Settings, system: str, tools: list[dict[str, Any]]) -
         "max_output_tokens или max_result_tokens либо увеличьте context_window, если окно "
         "модели на сервере больше."
     )
+
+
+def _tokens_for(chars: int) -> int:
+    """Наименьшее число токенов, в которое помещается столько символов."""
+    # Деление на дробное число символов в токене ошибается на токен в обе стороны: счёт
+    # начинается чуть ниже и доходит до первого подходящего числа.
+    tokens = max(0, int(chars / CHARS_PER_TOKEN) - 1)
+    while token_chars(tokens) < chars:
+        tokens += 1
+    return tokens
 
 
 def _base(text: str, start: Path) -> Path:

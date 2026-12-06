@@ -192,3 +192,29 @@ def test_instructions_of_any_weekday_fit_the_smallest_window_named_in_readme() -
     tools = Toolbox(contact_tools(Path("unused"))).schemas()
     for day in range(1, 8):
         check_window(Settings(context_window=5300), system_instructions(date(2026, 12, day)), tools)
+
+
+@pytest.mark.parametrize("needed", [69, 138, 207, 391, 1000])
+def test_window_named_in_the_refusal_is_exact_where_division_by_chars_per_token_is_not(
+    needed: int,
+) -> None:
+    """Деление на 2,3 в числах с плавающей точкой ошибается на токен в обе стороны."""
+    output, result = 1, 1
+    small = Settings(context_window=2, max_output_tokens=output, max_result_tokens=result)
+    system = "я" * (needed - len("[]") - small.max_result_chars)
+
+    named = re.search(r"не меньше (\d+)", refusal(small, system, []))
+
+    assert named is not None
+    enough = int(named.group(1))
+    check_window(
+        Settings(context_window=enough, max_output_tokens=output, max_result_tokens=result),
+        system,
+        [],
+    )
+    with pytest.raises(SettingsError):
+        check_window(
+            Settings(context_window=enough - 1, max_output_tokens=output, max_result_tokens=result),
+            system,
+            [],
+        )
