@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import NoReturn
 
 from local_agents.chat import run_chat
@@ -18,9 +19,11 @@ from local_agents.history import History, HistoryError
 from local_agents.importer import ImportFailure, import_vcards
 from local_agents.openai_model import OpenAIModel
 from local_agents.settings import (
+    SETTINGS_EXAMPLE,
     SETTINGS_SAMPLE,
     Settings,
     SettingsError,
+    imports_dir,
     load_settings,
     settings_path,
 )
@@ -30,20 +33,22 @@ _PROGRAM = "contacts"
 NOT_STARTED = 2
 _FAILED = 1
 _PROMPT = "> "
+_EXPORT_SUFFIX = ".vcf"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Разбирает аргументы и выполняет команду; возвращает код завершения."""
     try:
+        # Справка называет файл настроек и каталог выгрузок, поэтому каталог проекта нужен
+        # уже разбору аргументов.
         arguments = _parser().parse_args(argv)
-    except SystemExit as stop:
-        # Так argparse кончает работу после справки (код 0) и после неверного вызова.
-        return stop.code if isinstance(stop.code, int) else NOT_STARTED
-    try:
         settings = load_settings()
         if arguments.base is not None:
             # Каталог Базы из командной строки важнее каталога из файла настроек.
             settings = settings.with_base(arguments.base)
+    except SystemExit as stop:
+        # Так argparse кончает работу после справки (код 0) и после неверного вызова.
+        return stop.code if isinstance(stop.code, int) else NOT_STARTED
     except SettingsError as failure:
         _warn(f"{failure} Команда не выполнена.")
         return NOT_STARTED
@@ -57,7 +62,8 @@ def _chat(_: argparse.Namespace, settings: Settings) -> int:
     if not settings.model:
         _warn(
             f"В настройках не задана модель, чат не запущен. Запишите ключ model в файл "
-            f"{settings_path()}. Образец файла:\n{SETTINGS_SAMPLE}"
+            f"{settings_path()}; его образец — {SETTINGS_EXAMPLE} в каталоге проекта:\n"
+            f"{SETTINGS_SAMPLE}"
         )
         return NOT_STARTED
     print("Спрашивайте. Выход — Ctrl+D.")
@@ -66,14 +72,39 @@ def _chat(_: argparse.Namespace, settings: Settings) -> int:
 
 
 def _import(arguments: argparse.Namespace, settings: Settings) -> int:
+    try:
+        files = arguments.files or _exports()
+    except OSError as error:
+        _warn(
+            f"Каталог выгрузок {imports_dir()} не читается: {error}. Импорт не начат. "
+            "Проверьте, что это каталог и что к нему есть доступ, или назовите файлы в команде."
+        )
+        return NOT_STARTED
+    if not files:
+        _warn(
+            f"Выгрузок нет, импорт не начат. Положите файлы {_EXPORT_SUFFIX} с телефона "
+            f"в каталог {imports_dir()} или назовите их в команде."
+        )
+        return NOT_STARTED
     history = History(settings.base, warn=_warn)
     try:
-        report = import_vcards(arguments.files, settings.base, history=history)
+        report = import_vcards(files, settings.base, history=history)
     except ImportFailure as failure:
         _warn(str(failure))
         return _FAILED
     print(report.summary())
     return 0
+
+
+def _exports() -> list[Path]:
+    """Выгрузки из каталога проекта, по именам; каталог создаётся, чтобы было куда их класть."""
+    directory = imports_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    return sorted(
+        entry
+        for entry in directory.iterdir()
+        if entry.suffix.lower() == _EXPORT_SUFFIX and entry.is_file()
+    )
 
 
 def _undo(_: argparse.Namespace, settings: Settings) -> int:
@@ -115,7 +146,8 @@ class OwnerParser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = OwnerParser(
         prog=_PROGRAM,
-        description="Персональная база Контактов для локальных агентов.",
+        description="Персональная база Контактов для локальных агентов. "
+        f"Настройки — в файле {settings_path()}.",
         add_help=False,
     )
     add_help(parser)
@@ -125,7 +157,9 @@ def _parser() -> argparse.ArgumentParser:
         added = commands.add_parser(name, help=summary, description=description, add_help=False)
         add_help(added)
         added.add_argument(
-            "--base", metavar="КАТАЛОГ", help="каталог Базы (по умолчанию — из настроек)"
+            "--base",
+            metavar="КАТАЛОГ",
+            help=f"каталог Базы (по умолчанию — из файла настроек {settings_path()})",
         )
         return added
 
@@ -141,7 +175,13 @@ def _parser() -> argparse.ArgumentParser:
         "Создаёт в Базе Контакты из выгрузок vCard. Контакты, которые уже есть в Базе, "
         "не меняются, поэтому команду можно запускать повторно. Импорт отменяется "
         f"командой {_PROGRAM} undo.",
-    ).add_argument("files", nargs="+", metavar="ФАЙЛ", help="файл выгрузки .vcf")
+    ).add_argument(
+        "files",
+        nargs="*",
+        metavar="ФАЙЛ",
+        help=f"файл выгрузки {_EXPORT_SUFFIX}; без файлов — все выгрузки из каталога "
+        f"{imports_dir()}",
+    )
     command(
         "undo",
         "отменить последнее изменение, которое сделал агент или импорт",

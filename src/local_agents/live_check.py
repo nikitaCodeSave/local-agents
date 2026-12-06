@@ -43,6 +43,7 @@ from local_agents.importer import import_vcards
 from local_agents.sample_vcards import sample_exports
 from local_agents.settings import (
     DEFAULT_CONTEXT_WINDOW,
+    SETTINGS_EXAMPLE,
     SETTINGS_SAMPLE,
     Settings,
     SettingsError,
@@ -764,7 +765,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not settings.model:
         return _not_started(
             f"В настройках не задана модель. Запишите ключ model в файл {settings_path()} "
-            f"или передайте --model. Образец файла:\n{SETTINGS_SAMPLE}"
+            f"(образец — {SETTINGS_EXAMPLE} в каталоге проекта) или передайте --model. "
+            f"Образец файла:\n{SETTINGS_SAMPLE}"
         )
     if arguments.repeats < 1:
         return _not_started("Число повторов --repeats должно быть не меньше одного.")

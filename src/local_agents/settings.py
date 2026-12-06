@@ -1,15 +1,22 @@
-"""Настройки владельца: файл `~/.config/local-agents/config.toml`.
+"""Настройки владельца: файл `config.toml` в каталоге проекта.
 
 Адрес endpoint, имя модели, размер её окна, каталог Базы и ключ API. Из размера окна выводятся
-потолки ответа модели и выдачи tools. Тексты ошибок адресованы владельцу.
+потолки ответа модели и выдачи tools. Файл настроек, База и выгрузки с телефона лежат в каталоге
+проекта и в его git не попадают (ADR 0002). Тексты ошибок адресованы владельцу.
 """
 
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
+
+# Переменная окружения с каталогом проекта: тесты и проверки работают в стороне от настоящих
+# настроек и Базы, а владелец может держать вторую Базу.
+PROJECT_VARIABLE = "LOCAL_AGENTS_PROJECT"
+SETTINGS_EXAMPLE = "config.example.toml"
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:8000/v1"
 DEFAULT_CONTEXT_WINDOW = 32768
@@ -25,7 +32,7 @@ SETTINGS_SAMPLE = f"""\
 endpoint = "{DEFAULT_ENDPOINT}"
 model = "имя-модели-на-вашем-сервере"
 context_window = {DEFAULT_CONTEXT_WINDOW}
-base = "~/contacts"
+base = "data/base"
 """
 
 
@@ -48,8 +55,8 @@ class Settings:
     endpoint: str = DEFAULT_ENDPOINT
     model: str = ""
     context_window: int = DEFAULT_CONTEXT_WINDOW
-    # Домашний каталог берётся в момент создания настроек, а не при загрузке модуля.
-    base: Path = field(default_factory=lambda: Path.home() / "contacts")
+    # Каталог проекта берётся в момент создания настроек, а не при загрузке модуля.
+    base: Path = field(default_factory=lambda: project_dir() / "data" / "base")
     api_key: str = ""
 
     @property
@@ -63,11 +70,15 @@ class Settings:
         return token_chars(output_tokens(self.context_window))
 
     def with_base(self, base: str) -> Settings:
-        """Те же настройки с другим каталогом Базы; `~` раскрывается."""
+        """Те же настройки с другим каталогом Базы; `~` раскрывается.
+
+        Относительный путь остаётся относительным к текущему каталогу — так владелец называет
+        Базу в командной строке.
+        """
         if not base.strip():
             # Пустой путь означал бы текущий каталог — и чужие файлы в Истории Базы.
             raise SettingsError(
-                "Каталог Базы не задан: путь пуст. Укажите каталог, например ~/contacts."
+                "Каталог Базы не задан: путь пуст. Укажите каталог, например data/base."
             )
         try:
             return replace(self, base=Path(base.strip()).expanduser())
@@ -78,9 +89,37 @@ class Settings:
             ) from None
 
 
+def project_dir() -> Path:
+    """Каталог проекта: в нём лежат файл настроек, База и выгрузки с телефона."""
+    named = os.environ.get(PROJECT_VARIABLE, "")
+    if named:
+        try:
+            return Path(named).expanduser().absolute()
+        except RuntimeError:
+            raise SettingsError(
+                f"Переменная окружения {PROJECT_VARIABLE} указывает на домашний каталог "
+                f"пользователя, которого нет: «{named}». Укажите в ней другой каталог."
+            ) from None
+    # Код запущен из клона: пакет лежит в `src/` рядом с `pyproject.toml`. От текущего каталога
+    # ответ не зависит — чат и MCP-сервер, запущенные из разных мест, работают с одной Базой.
+    package = Path(__file__).resolve().parent
+    clone = package.parent.parent
+    if package.parent.name == "src" and (clone / "pyproject.toml").is_file():
+        return clone
+    raise SettingsError(
+        "Каталог проекта не найден: программа запущена не из каталога проекта local-agents. "
+        f"Укажите каталог с файлом настроек и Базой в переменной окружения {PROJECT_VARIABLE}."
+    )
+
+
 def settings_path() -> Path:
     """Где лежит файл настроек."""
-    return Path.home() / ".config" / "local-agents" / "config.toml"
+    return project_dir() / "config.toml"
+
+
+def imports_dir() -> Path:
+    """Каталог выгрузок с телефона, из которого `contacts import` берёт файлы без подсказки."""
+    return project_dir() / "data" / "import"
 
 
 def load_settings(path: Path | None = None) -> Settings:
@@ -115,9 +154,11 @@ def load_settings(path: Path | None = None) -> Settings:
     if base is None:
         return settings
     try:
-        return settings.with_base(base)
+        chosen = settings.with_base(base)
     except SettingsError as failure:
         raise SettingsError(f"В файле настроек {path}, ключ «base»: {failure}") from None
+    # Относительный путь из файла отсчитывается от каталога проекта, а не от текущего каталога.
+    return replace(chosen, base=project_dir() / chosen.base)
 
 
 def _check_value(path: Path, key: str, value: Any) -> None:

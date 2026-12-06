@@ -434,10 +434,67 @@ def test_command_reports_wrong_call_in_russian_and_returns_code(
 ) -> None:
     from local_agents.cli import main
 
-    code = main(["import"])
+    code = main(["import", "--base"])
 
     assert code == 2
-    assert re.search("[а-яё]", capsys.readouterr().err) is not None
+    assert "Команда вызвана неверно" in capsys.readouterr().err
+
+
+def test_command_reports_exports_directory_that_is_a_file_without_traceback(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """На месте каталога выгрузок лежит файл — отказ с путём, а не трассировка."""
+    from local_agents.cli import main
+
+    (project / "data").mkdir()
+    (project / "data" / "import").write_text("не каталог", encoding="utf-8")
+
+    code = main(["import"])
+
+    refusal = capsys.readouterr().err
+    assert code == 2
+    assert str(project / "data" / "import") in refusal
+    assert "Импорт не начат" in refusal
+    assert not (project / "data" / "base").exists()
+
+
+def test_command_reports_project_in_home_of_unknown_user_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from local_agents.cli import main
+
+    monkeypatch.setenv("LOCAL_AGENTS_PROJECT", "~no-such-user-for-local-agents/project")
+
+    code = main(["undo"])
+
+    refusal = capsys.readouterr().err
+    assert code == 2
+    assert "LOCAL_AGENTS_PROJECT" in refusal
+    assert "Команда не выполнена" in refusal
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["chat"], ["import"]], ids=["help", "chat", "import"])
+def test_command_outside_a_clone_asks_for_the_project_variable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    """Пакет установлен не из клона, переменная не задана — сообщение, а не трассировка."""
+    from local_agents import settings
+    from local_agents.cli import main
+
+    monkeypatch.delenv("LOCAL_AGENTS_PROJECT")
+    monkeypatch.setattr(
+        settings, "__file__", str(tmp_path / "site-packages" / "local_agents" / "settings.py")
+    )
+
+    code = main(argv)
+
+    refusal = capsys.readouterr().err
+    assert code == 2
+    assert "LOCAL_AGENTS_PROJECT" in refusal
+    assert "Команда не выполнена" in refusal
 
 
 def test_command_reports_unknown_home_directory_without_traceback(
