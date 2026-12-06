@@ -1,7 +1,8 @@
 """Модель за OpenAI-совместимым API: LiteLLM, vLLM, ollama, llama.cpp.
 
 Превращает поток ответа в события цикла агента: текст — кусками, как пришёл; вызовы tools —
-собранными из частей; рассуждения модели отбрасываются. Тексты ошибок адресованы владельцу.
+собранными из частей; рассуждения модели отбрасываются, а по Настройкам и выключаются. Тексты
+ошибок адресованы владельцу.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from local_agents.agent import Finish, ModelError, ModelEvent, TextDelta, ToolCall
-from local_agents.settings import Settings
+from local_agents.settings import REASONING_OFF, Settings
 
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
@@ -38,6 +39,10 @@ class OpenAIModel:
         }
         if tools:
             request["tools"] = tools
+        if self._settings.reasoning == REASONING_OFF:
+            # Поле стандартного API; с включёнными рассуждениями запрос идёт без него — сервер
+            # рассуждает сам (issue #25).
+            request["reasoning_effort"] = "none"
         calls = _Calls()
         reason: str | None = None
         visible = _VisibleText()

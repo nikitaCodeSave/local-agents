@@ -6,7 +6,10 @@
 ответ. У сценария есть образец решения: его проигрывает подставная модель в тестах, поэтому
 сами проверки проверены без сети. Запуск на живой модели:
 
-    uv run python -m local_agents.live_check [--model ИМЯ] [--repeats N] [--scenario ИМЯ ...]
+    uv run python -m local_agents.live_check [--model ИМЯ] [--reasoning on|off] [--repeats N]
+        [--scenario ИМЯ ...]
+
+Прогоны идут на Настройках владельца: окно, потолки и память — как в его чате.
 
 Тексты адресованы владельцу и написаны по-русски.
 """
@@ -25,24 +28,16 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from local_agents.agent import (
-    Agent,
-    Finish,
-    Model,
-    ModelError,
-    ModelEvent,
-    TextDelta,
-    ToolCall,
-    system_instructions,
-)
-from local_agents.base import open_base
+from local_agents.agent import Finish, Model, ModelError, ModelEvent, TextDelta, ToolCall
+from local_agents.chat import chat_agent, check_chat_window
 from local_agents.cli import NOT_STARTED, OwnerParser, add_help
 from local_agents.contacts import Contact, check_contact_format, read_contact
 from local_agents.history import History, HistoryError
 from local_agents.importer import import_vcards
 from local_agents.sample_vcards import sample_exports
 from local_agents.settings import (
-    DEFAULT_CONTEXT_WINDOW,
+    REASONING_OFF,
+    REASONING_ON,
     Settings,
     SettingsError,
     load_settings,
@@ -160,25 +155,28 @@ def run_scenario(
     scenario: Scenario,
     model: Model,
     *,
-    context_window: int = DEFAULT_CONTEXT_WINDOW,
+    settings: Settings | None = None,
     today: Callable[[], date] = date.today,
 ) -> ScenarioResult:
-    """Прогоняет сценарий на свежей Базе во временном каталоге и проверяет, чем он кончился."""
+    """Прогоняет сценарий на свежей Базе во временном каталоге и проверяет, чем он кончился.
+
+    Из `settings` берутся окно, потолки и число прошлых вопросов; каталог Базы из них не
+    читается и не меняется.
+    """
     started = time.monotonic()
     calls: list[tuple[str, dict[str, Any]]] = []
     notices: list[str] = []
     answers: list[str] = []
     problems: list[str] = []
     with tempfile.TemporaryDirectory(prefix="local-agents-check-") as work:
-        settings = Settings(model="check", context_window=context_window, base=Path(work) / "base")
+        settings = replace(settings or Settings(), base=Path(work) / "base")
         base = _fresh_base(Path(work), scenario, settings.max_result_chars)
         before = _snapshot(base)
         commits = len(_subjects(base))
-        agent = Agent(
+        agent = chat_agent(
+            settings,
             model,
-            open_base(settings, warn=notices.append, today=today),
-            system=lambda: system_instructions(today()),
-            context_window=context_window,
+            today=today,
             on_tool=lambda name, arguments: calls.append((name, arguments)),
             on_notice=notices.append,
         )
@@ -743,6 +741,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_help(parser)
     parser.add_argument("--model", metavar="ИМЯ", help="имя модели (по умолчанию — из настроек)")
     parser.add_argument(
+        "--reasoning",
+        choices=(REASONING_ON, REASONING_OFF),
+        help="рассуждения модели перед ответом (по умолчанию — из настроек)",
+    )
+    parser.add_argument(
         "--repeats",
         type=int,
         default=_DEFAULT_REPEATS,
@@ -761,6 +764,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _not_started(str(failure))
     if arguments.model:
         settings = replace(settings, model=arguments.model)
+    if arguments.reasoning:
+        settings = replace(settings, reasoning=arguments.reasoning)
     if not settings.model:
         return _not_started(
             f"В настройках не задана модель. Запишите ключ model в файл {settings_path()} "
@@ -775,6 +780,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Нет сценариев с именами: {', '.join(unknown)}. Известные: {', '.join(known)}."
         )
     chosen = [known[name] for name in arguments.scenario] if arguments.scenario else SCENARIOS
+    try:
+        check_chat_window(settings)
+    except SettingsError as failure:
+        return _not_started(f"{failure} Файл настроек — {settings_path()}.")
 
     # Пакет openai нужен только здесь; тесты программы проверки обходятся без него.
     from local_agents.openai_model import OpenAIModel
@@ -782,9 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     results: list[ScenarioResult] = []
     for scenario in chosen:
         for _ in range(arguments.repeats):
-            result = run_scenario(
-                scenario, OpenAIModel(settings), context_window=settings.context_window
-            )
+            result = run_scenario(scenario, OpenAIModel(settings), settings=settings)
             results.append(result)
             mark = "пройден" if result.passed else "НЕ пройден"
             print(f"{scenario.name}: {mark} за {result.seconds:.0f} с", file=sys.stderr)
@@ -792,9 +799,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # Сервер недоступен: остальные прогоны дали бы то же самое.
                 print(f"{result.problems[0]} Проверка остановлена.", file=sys.stderr)
                 return 1
+    reasoning = "включены" if settings.reasoning == REASONING_ON else "выключены"
+    remembered = (
+        "сколько помещается"
+        if settings.memory_questions is None
+        else str(settings.memory_questions)
+    )
     print(
-        f"Модель: {settings.model}, окно {settings.context_window} токенов, "
-        f"потолок результата tool — {settings.max_result_chars} символов.\n"
+        f"Модель: {settings.model}, рассуждения {reasoning}, окно {settings.context_window} "
+        f"токенов, потолок ответа — {settings.max_output_tokens} токенов, потолок результата "
+        f"tool — {settings.max_result_tokens} токенов, прошлых вопросов в памяти — {remembered}.\n"
     )
     print(report(results))
     return 0 if all(result.passed for result in results) else 1

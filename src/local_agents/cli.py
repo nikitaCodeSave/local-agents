@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
-from local_agents.chat import run_chat
+from local_agents.chat import check_chat_window, run_chat
 from local_agents.history import History, HistoryError
 from local_agents.importer import ImportFailure, import_vcards
 from local_agents.openai_model import OpenAIModel
@@ -63,6 +63,11 @@ def _chat(_: argparse.Namespace, settings: Settings) -> int:
             f"В настройках не задана модель, чат не запущен. Запишите ключ model в файл "
             f"{settings_path()}. {sample_hint()}"
         )
+        return NOT_STARTED
+    try:
+        check_chat_window(settings)
+    except SettingsError as failure:
+        _warn(f"{failure} Файл настроек — {settings_path()}. Чат не запущен.")
         return NOT_STARTED
     print("Спрашивайте. Выход — Ctrl+D.")
     run_chat(settings, OpenAIModel(settings), read_line=_read_line, write=_write)

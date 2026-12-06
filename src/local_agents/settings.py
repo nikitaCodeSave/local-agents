@@ -1,12 +1,15 @@
 """Настройки владельца: файл `config.toml` в Каталоге проекта.
 
-Адрес endpoint, имя модели, размер её окна, каталог Базы и ключ API. Из размера окна выводятся
-потолки ответа модели и выдачи tools. Файл настроек, База и Выгрузки лежат в Каталоге проекта
-и в его git не попадают (ADR 0002). Тексты ошибок адресованы владельцу.
+Адрес endpoint, имя модели, каталог Базы, ключ API и параметры запроса: рассуждает ли модель,
+размер её окна, потолки ответа и результата tool, число прошлых вопросов в Переписке. Потолки,
+которые не заданы, выводятся из размера окна. Файл настроек, База и Выгрузки лежат в Каталоге
+проекта и в его git не попадают (ADR 0002). Тексты ошибок адресованы владельцу.
 """
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field, fields, replace
@@ -25,8 +28,15 @@ _IMPORTS = "data/import"
 DEFAULT_ENDPOINT = "http://127.0.0.1:8000/v1"
 DEFAULT_CONTEXT_WINDOW = 32768
 _MIN_CONTEXT_WINDOW = 1024
-# На столько частей делится окно: одна часть — потолок ответа модели и результата tool (issue #4).
+# На столько частей делится окно: одна часть — потолок ответа модели и потолок результата tool,
+# когда владелец их не задал (issue #4).
 _WINDOW_PARTS = 8
+# Потолок не задан: при создании настроек на его место встаёт часть окна.
+_FROM_WINDOW = 0
+_DEFAULT_LIMIT = DEFAULT_CONTEXT_WINDOW // _WINDOW_PARTS
+# Рассуждения модели перед ответом; что из двух лучше, замерено в issue #25.
+REASONING_ON = "on"
+REASONING_OFF = "off"
 # Сколько символов приходится на токен. Точного счётчика у OpenAI-совместимого API нет; число
 # замерено на модели владельца (issue #15) по самому плотному тексту — результатам tools:
 # файлы Базы дают 2,3–2,4, системные инструкции — 2,9, схемы tools — 3,5.
@@ -35,13 +45,22 @@ CHARS_PER_TOKEN = 2.3
 SETTINGS_SAMPLE = f"""\
 endpoint = "{DEFAULT_ENDPOINT}"
 model = "имя-модели-на-вашем-сервере"
-context_window = {DEFAULT_CONTEXT_WINDOW}
 base = "{_DEFAULT_BASE}"
+
+# Рассуждения модели перед ответом: "{REASONING_ON}" — немного точнее, "{REASONING_OFF}" — быстрее.
+reasoning = "{REASONING_ON}"
+
+# Память чата, в токенах. Запрос и ответ вместе занимают не больше context_window.
+context_window = {DEFAULT_CONTEXT_WINDOW}
+# max_output_tokens = {_DEFAULT_LIMIT}   # потолок одного ответа вместе с рассуждениями; \
+без ключа — окно / 8
+# max_result_tokens = {_DEFAULT_LIMIT}   # потолок одного результата tool; без ключа — окно / 8
+# memory_questions = 10      # сколько прошлых вопросов помнить; без ключа — сколько помещается
 """
 
 
-def output_tokens(context_window: int) -> int:
-    """Часть окна, оставленная на один ответ модели, в токенах."""
+def limit_from_window(context_window: int) -> int:
+    """Потолок ответа модели или результата tool, когда он не задан: часть окна, в токенах."""
     return context_window // _WINDOW_PARTS
 
 
@@ -62,16 +81,24 @@ class Settings:
     # Каталог проекта берётся в момент создания настроек, а не при загрузке модуля.
     base: Path = field(default_factory=lambda: project_dir() / _DEFAULT_BASE)
     api_key: str = ""
+    reasoning: str = REASONING_ON
+    # Потолки одного ответа модели (вместе с рассуждениями) и одного результата tool, в токенах.
+    max_output_tokens: int = _FROM_WINDOW
+    max_result_tokens: int = _FROM_WINDOW
+    # Сколько прошлых вопросов помнит чат; `None` — сколько помещается в окно.
+    memory_questions: int | None = None
 
-    @property
-    def max_output_tokens(self) -> int:
-        """Потолок одного ответа модели, в токенах."""
-        return output_tokens(self.context_window)
+    def __post_init__(self) -> None:
+        # Незаданный потолок выводится из окна один раз, при создании: дальше это обычное поле,
+        # и `replace(..., context_window=...)` его не пересчитывает.
+        for limit in _LIMITS:
+            if getattr(self, limit) == _FROM_WINDOW:
+                object.__setattr__(self, limit, limit_from_window(self.context_window))
 
     @property
     def max_result_chars(self) -> int:
         """Потолок одного результата tool, в символах."""
-        return token_chars(output_tokens(self.context_window))
+        return token_chars(self.max_result_tokens)
 
     def with_base(self, base: str) -> Settings:
         """Те же настройки с другим каталогом Базы; `~` раскрывается.
@@ -80,6 +107,31 @@ class Settings:
         Базу в командной строке.
         """
         return replace(self, base=_base(base, Path()))
+
+
+_LIMITS = ("max_output_tokens", "max_result_tokens")
+
+
+def check_window(settings: Settings, system: str, tools: list[dict[str, Any]]) -> None:
+    """Отказывает настройкам, с которыми агент не сможет прочитать ни одного файла.
+
+    В запрос должны поместиться системные инструкции, схемы tools и один результат tool
+    наибольшего размера; место под запрос — окно без потолка ответа.
+    """
+    needed = len(system) + len(json.dumps(tools, ensure_ascii=False)) + settings.max_result_chars
+    if needed <= token_chars(settings.context_window - settings.max_output_tokens):
+        return
+    enough = settings.max_output_tokens + math.ceil(needed / CHARS_PER_TOKEN)
+    while token_chars(enough - settings.max_output_tokens) < needed:
+        enough += 1  # деление на дробное число символов в токене могло округлиться вниз
+    raise SettingsError(
+        f"Окно модели мало для чата: context_window = {settings.context_window} токенов, "
+        f"а с потолком ответа {settings.max_output_tokens} токенов и потолком результата tool "
+        f"{settings.max_result_tokens} токенов чату нужно не меньше {enough}. В запрос должны "
+        "поместиться инструкции, схемы tools и один результат tool. Уменьшите "
+        "max_output_tokens или max_result_tokens либо увеличьте context_window, если окно "
+        "модели на сервере больше."
+    )
 
 
 def _base(text: str, start: Path) -> Path:
@@ -172,6 +224,14 @@ def load_settings(path: Path | None = None) -> Settings:
                 f"Исправьте или уберите его. Известные ключи: {', '.join(known)}."
             )
         _check_value(path, key, value)
+    window = values.get("context_window", DEFAULT_CONTEXT_WINDOW)
+    for key in _LIMITS:
+        if values.get(key, _FROM_WINDOW) >= window:
+            raise SettingsError(
+                f"В файле настроек {path} значение «{key}» — {values[key]} — не меньше окна "
+                f"модели ({window} токенов, ключ context_window). Потолок должен быть меньше "
+                "окна: запрос и ответ занимают его вместе."
+            )
     base = values.pop("base", None)
     settings = Settings(**values)
     if base is None:
@@ -183,18 +243,34 @@ def load_settings(path: Path | None = None) -> Settings:
         raise SettingsError(f"В файле настроек {path}, ключ «base»: {failure}") from None
 
 
+# Ключи с целыми числами: наименьшее значение и что это за число.
+_COUNTS = {
+    "context_window": (_MIN_CONTEXT_WINDOW, "размером окна модели в токенах, например 32768"),
+    "max_output_tokens": (1, "потолком одного ответа модели в токенах, например 4096"),
+    "max_result_tokens": (1, "потолком одного результата tool в токенах, например 4096"),
+    "memory_questions": (0, "числом прошлых вопросов, которые помнит чат, например 10"),
+}
+
+
 def _check_value(path: Path, key: str, value: Any) -> None:
-    if key == "context_window":
+    if key in _COUNTS:
+        minimum, meaning = _COUNTS[key]
         # bool в Python — тоже int, но `context_window = true` — это ошибка.
         if not isinstance(value, int) or isinstance(value, bool):
             raise SettingsError(
-                f"В файле настроек {path} значение «{key}» должно быть целым числом "
-                "— размером окна модели в токенах, например 32768."
+                f"В файле настроек {path} значение «{key}» должно быть целым числом — {meaning}."
             )
-        if value < _MIN_CONTEXT_WINDOW:
+        if value < minimum:
             raise SettingsError(
                 f"В файле настроек {path} значение «{key}» слишком мало: {value}. "
-                f"Окно модели должно быть не меньше {_MIN_CONTEXT_WINDOW} токенов."
+                f"Наименьшее допустимое — {minimum}."
+            )
+    elif key == "reasoning":
+        if value not in (REASONING_ON, REASONING_OFF):
+            raise SettingsError(
+                f"В файле настроек {path} значение «{key}» должно быть "
+                f'"{REASONING_ON}" (модель рассуждает перед ответом) или "{REASONING_OFF}" '
+                "(отвечает сразу)."
             )
     elif not isinstance(value, str):
         raise SettingsError(
