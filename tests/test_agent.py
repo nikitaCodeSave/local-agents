@@ -4,6 +4,9 @@
 запросе, какие tools вызваны и в каком порядке, что пришло в `on_text`, `on_tool`, `on_notice`
 и что вернул `ask`. Реестр собран из простых tools теста. Тексты для владельца и для модели
 проверяются по фактам (кириллица, непустота, отличие от другого текста), а не по формулировкам.
+
+Потолок ответа (`max_output_tokens`) и число прошлых вопросов (`memory_questions`) — из
+тикета #25.
 """
 
 from __future__ import annotations
@@ -293,9 +296,13 @@ MARK_ROOM = 300
 SLACK = 300
 
 
-def budget(window: int) -> int:
-    """Сколько символов запроса помещается в окно — формула из тикета #15."""
-    return int((window - window // 8) * CHARS_PER_TOKEN)
+def budget(window: int, max_output_tokens: int | None = None) -> int:
+    """Сколько символов запроса помещается в окно — формула из тикета #15.
+
+    Место под ответ модели — `max_output_tokens`; не задан — восьмая часть окна (тикет #25).
+    """
+    reserved = window // 8 if max_output_tokens is None else max_output_tokens
+    return int((window - reserved) * CHARS_PER_TOKEN)
 
 
 def size(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
@@ -338,13 +345,14 @@ def assert_fits(
     question: str,
     originals: dict[str, str],
     window: int,
+    max_output_tokens: int | None = None,
     within_budget: bool = True,
 ) -> dict[str, str]:
     """Проверяет запрос при маленьком окне по пунктам тикета.
 
     `originals` — исходные результаты всех вызовов: id -> текст. `within_budget=False` — для
-    запроса, который уместить нельзя. Возвращает, что стало с каждым результатом в запросе:
-    `"intact"` или `"mark"`.
+    запроса, который уместить нельзя. `max_output_tokens` — потолок ответа, заданный агенту.
+    Возвращает, что стало с каждым результатом в запросе: `"intact"` или `"mark"`.
     """
     assert messages[0]["role"] == "system"
     assert messages[0]["content"] == SYSTEM
@@ -353,7 +361,7 @@ def assert_fits(
     assert contents(messages, "user")[-1] == question
     assert_paired(messages)
     if within_budget:
-        assert size(messages, tools) <= budget(window)
+        assert size(messages, tools) <= budget(window, max_output_tokens)
 
     state: dict[str, str] = {}
     for call_id, text in results_by_id(messages).items():
@@ -1643,6 +1651,370 @@ def test_long_arguments_are_evicted_with_the_oldest_questions() -> None:
         "tool",
     ]
     assert content(request[-4]) == answers[2]
+
+
+# --- потолок ответа (тикет #25) ----------------------------------------------------------------
+
+# Потолки ответа для маленького окна. Числа подобраны так, что место под запрос —
+# `int((окно - потолок) * 2.3)` — на символ меньше, чем разность `int(окно * 2.3)` и
+# `int(потолок * 2.3)`: формула с другим порядком действий от этого отличается.
+SMALL_OUTPUT_LIMIT = 103
+BIG_OUTPUT_LIMIT = 1203
+
+# Как агенту задан потолок ответа: случай -> (аргументы `Agent`, потолок для расчёта места).
+OUTPUT_LIMITS: dict[str, tuple[dict[str, Any], int | None]] = {
+    "not_given": ({}, None),
+    "none": ({"max_output_tokens": None}, None),
+    "small": ({"max_output_tokens": SMALL_OUTPUT_LIMIT}, SMALL_OUTPUT_LIMIT),
+    "big": ({"max_output_tokens": BIG_OUTPUT_LIMIT}, BIG_OUTPUT_LIMIT),
+}
+
+
+def test_room_for_the_request_is_the_window_without_the_output_limit() -> None:
+    """Предпосылка тестов потолка ответа: числа — по формуле тикета #25."""
+    assert budget(SMALL_WINDOW) == budget(SMALL_WINDOW, SMALL_WINDOW // 8) == 5372
+    assert budget(SMALL_WINDOW, SMALL_OUTPUT_LIMIT) == 5901
+    assert budget(SMALL_WINDOW, BIG_OUTPUT_LIMIT) == 3371
+    assert budget(32768, 8192) == 56524
+    whole = int(SMALL_WINDOW * CHARS_PER_TOKEN)
+    for limit in (SMALL_OUTPUT_LIMIT, BIG_OUTPUT_LIMIT):
+        assert budget(SMALL_WINDOW, limit) == whole - int(limit * CHARS_PER_TOKEN) - 1
+
+
+@pytest.mark.parametrize("excess", [0, 1], ids=["exactly_the_room", "one_char_over"])
+@pytest.mark.parametrize("case", list(OUTPUT_LIMITS))
+def test_request_of_exactly_the_room_left_by_the_output_limit_is_whole(
+    case: str, excess: int
+) -> None:
+    """Граница места под запрос: `token_chars(окно - потолок ответа)`, без потолка — как раньше."""
+    options, max_output_tokens = OUTPUT_LIMITS[case]
+    earlier = "Вопрос, заданный раньше?"
+    limit = budget(SMALL_WINDOW, max_output_tokens)
+    length = limit + excess - planned(earlier, QUESTION)
+    said = big_text("сказано", length // 40 + 1)[:length]
+    assert len(said) == length
+    model = FakeModel(answer(said), answer("Готово."))
+    agent = make_agent(model, Probe(), context_window=SMALL_WINDOW, **options)
+    assert planned(earlier, said, QUESTION) == limit + excess
+
+    agent.ask(earlier)
+    agent.ask(QUESTION)
+
+    assert len(model.requests) == 2
+    request = model.requests[1]
+    texts = [content(message) for message in request]
+    if excess == 0:
+        assert size(request, model.tools[1]) == limit
+        assert texts == [SYSTEM, earlier, said, QUESTION]
+    else:
+        # Пометить нечего: прежний вопрос убран вместе с ответом, текущий остался.
+        assert size(request, model.tools[1]) <= limit
+        assert texts == [SYSTEM, QUESTION]
+
+
+@pytest.mark.parametrize(
+    ("max_output_tokens", "expected"),
+    [
+        (SMALL_OUTPUT_LIMIT, {"call-0": "intact", "call-1": "intact"}),
+        (BIG_OUTPUT_LIMIT, {"call-0": "mark", "call-1": "intact"}),
+    ],
+    ids=["small_limit_fits", "big_limit_evicts"],
+)
+def test_conversation_that_fits_with_a_small_output_limit_is_evicted_with_a_big_one(
+    max_output_tokens: int, expected: dict[str, str]
+) -> None:
+    probe = Probe()
+    lines = 40
+    calls = [fetching("call-0", "альфа", lines), fetching("call-1", "бета", lines)]
+    originals = {"call-0": big_text("альфа", lines), "call-1": big_text("бета", lines)}
+    model = FakeModel(calling(calls[0]), calling(calls[1]), answer("Готово."))
+    agent = make_agent(
+        model, probe, context_window=SMALL_WINDOW, max_output_tokens=max_output_tokens
+    )
+    small = budget(SMALL_WINDOW, SMALL_OUTPUT_LIMIT)
+    big = budget(SMALL_WINDOW, BIG_OUTPUT_LIMIT)
+    # Оба результата целыми помещаются при малом потолке ответа и не помещаются при большом;
+    # с пометкой на месте старшего запрос помещается и при большом.
+    assert planned(QUESTION, *calls, *originals.values()) <= small - SLACK
+    assert planned(QUESTION, *calls, *originals.values()) > big
+    assert planned(QUESTION, *calls, originals["call-1"]) + MARK_ROOM <= big
+
+    result = agent.ask(QUESTION)
+
+    assert result == "Готово."
+    assert len(probe.runs) == 2
+    states = [
+        assert_request_fits(
+            model,
+            number,
+            question=QUESTION,
+            originals=originals,
+            max_output_tokens=max_output_tokens,
+        )
+        for number in range(3)
+    ]
+    assert states == [{}, {"call-0": "intact"}, expected]
+
+
+# --- число прошлых вопросов (тикет #25) --------------------------------------------------------
+
+
+def transcript(request: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """Сообщения запроса по порядку: роль и содержимое."""
+    return [(message["role"], content(message)) for message in request]
+
+
+@pytest.mark.parametrize("memory", [1, 2, 3])
+def test_memory_questions_keeps_the_last_questions_with_their_calls_results_and_answers(
+    memory: int,
+) -> None:
+    probe = Probe()
+    turns = 5
+    questions = [f"Вопрос номер {number}?" for number in range(turns)]
+    replies: list[Reply] = []
+    for number in range(turns):
+        replies.append(calling(call(f"call-{number}", "echo", text=f"слово {number}")))
+        replies.append(answer(f"Ответ номер {number}."))
+    model = FakeModel(*replies)
+    # Окно по умолчанию: место не ограничивает.
+    agent = make_agent(model, probe, memory_questions=memory)
+
+    for question in questions:
+        agent.ask(question)
+
+    assert len(model.requests) == 2 * turns
+    assert len(probe.runs) == turns
+    for number in range(turns):
+        remembered = range(max(0, number - memory), number)
+        past: list[tuple[str, str]] = []
+        for earlier in remembered:
+            past += [
+                ("user", questions[earlier]),
+                ("assistant", ""),
+                ("tool", f"эхо: слово {earlier}"),
+                ("assistant", f"Ответ номер {earlier}."),
+            ]
+        # Запрос на новый вопрос: системное сообщение, последние прошлые вопросы целиком —
+        # с вызовами, результатами и ответами — и сам вопрос, в исходном порядке.
+        asked = model.requests[2 * number]
+        assert transcript(asked) == [("system", SYSTEM), *past, ("user", questions[number])]
+        assert [requested["id"] for requested in requested_calls(asked)] == [
+            f"call-{earlier}" for earlier in remembered
+        ]
+        assert_paired(asked)
+        # Запрос после вызова tool: то же и все сообщения текущего вопроса.
+        after = model.requests[2 * number + 1]
+        assert transcript(after) == [
+            ("system", SYSTEM),
+            *past,
+            ("user", questions[number]),
+            ("assistant", ""),
+            ("tool", f"эхо: слово {number}"),
+        ]
+        assert_paired(after)
+
+
+def test_memory_questions_of_zero_leaves_only_the_messages_of_the_current_question() -> None:
+    probe = Probe()
+    questions = [QUESTION, SECOND_QUESTION, "А кто из них старше?"]
+    model = FakeModel(
+        calling(call("call-0", "echo", text="первый")),
+        calling(call("call-1", "shout", text="второй"), call("call-2", "echo", text="третий")),
+        answer("Иванов Пётр."),
+        answer("Никто."),
+        calling(call("call-3", "echo", text="четвёртый")),
+        answer("Иванов."),
+    )
+    agent = make_agent(model, probe, memory_questions=0)
+
+    answers = [agent.ask(question) for question in questions]
+
+    assert answers == ["Иванов Пётр.", "Никто.", "Иванов."]
+    assert len(probe.runs) == 4
+    # Запрос на новый вопрос — системное сообщение и этот вопрос; запросы внутри вопроса
+    # содержат все его сообщения.
+    assert [roles(request) for request in model.requests] == [
+        ["system", "user"],
+        ["system", "user", "assistant", "tool"],
+        ["system", "user", "assistant", "tool", "assistant", "tool", "tool"],
+        ["system", "user"],
+        ["system", "user"],
+        ["system", "user", "assistant", "tool"],
+    ]
+    asked = [contents(request, "user") for request in model.requests]
+    assert asked == [[questions[0]]] * 3 + [[questions[1]]] + [[questions[2]]] * 2
+    assert all(request[0]["content"] == SYSTEM for request in model.requests)
+    assert results_by_id(model.requests[2]) == {
+        "call-0": "эхо: первый",
+        "call-1": "ЭХО: ВТОРОЙ!",
+        "call-2": "эхо: третий",
+    }
+    assert results_by_id(model.requests[5]) == {"call-3": "эхо: четвёртый"}
+    for request in model.requests:
+        assert_paired(request)
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["not_given", "none"])
+def test_without_memory_questions_the_conversation_grows_while_it_fits(given: bool) -> None:
+    turns = 40
+    questions = [f"Вопрос номер {number}?" for number in range(turns)]
+    answers = [f"Ответ номер {number}." for number in range(turns)]
+    model = FakeModel(*(answer(text) for text in answers))
+    options = {"memory_questions": None} if given else {}
+    agent = make_agent(model, Probe(), **options)
+
+    for question in questions:
+        agent.ask(question)
+
+    for number, request in enumerate(model.requests):
+        assert contents(request, "user") == questions[: number + 1]
+        assert contents(request, "assistant") == answers[:number]
+
+
+def test_memory_questions_and_a_small_window_limit_the_request_together() -> None:
+    memory = 5
+    turns = 12
+    questions = [f"Вопрос номер {number}?" for number in range(turns)]
+    # Восемь коротких ответов, затем длинные: сначала Переписку ограничивает число вопросов,
+    # потом — место под запрос.
+    answers = [f"Ответ номер {number}." for number in range(8)]
+    answers += [big_text(f"ответ{number}", 38) for number in range(8, turns)]
+    model = FakeModel(*(answer(text) for text in answers))
+    agent = make_agent(model, Probe(), context_window=SMALL_WINDOW, memory_questions=memory)
+    limit = budget(SMALL_WINDOW)
+    # Восьмой вопрос: все семь прошлых поместились бы с запасом — ограничивает только число.
+    assert planned(*questions[:8], *answers[:7]) <= limit - SLACK
+    # Последний вопрос: пять прошлых уже не помещаются.
+    assert planned(*questions[6:], *answers[6:11]) > limit
+    kept = memory
+    while planned(*questions[11 - kept :], *answers[11 - kept : 11]) > limit:
+        kept -= 1
+    assert 0 < kept < memory
+
+    for question in questions:
+        agent.ask(question)
+
+    assert len(model.requests) == turns
+    remembered: list[int] = []
+    for number, request in enumerate(model.requests):
+        asked = contents(request, "user")
+        assert asked[-1] == questions[number]
+        past = len(asked) - 1
+        remembered.append(past)
+        # Оба ограничения выполнены: запрос помещается, прошлых вопросов не больше пяти.
+        assert size(request, model.tools[number]) <= limit
+        assert past <= memory
+        # Остались последние прошлые вопросы, подряд и вместе со своими ответами.
+        assert asked[:-1] == questions[number - past : number]
+        assert contents(request, "assistant") == answers[number - past : number]
+        assert request[0] == {"role": "system", "content": SYSTEM}
+    # Пока помещается всё, прошлых вопросов ровно столько, сколько разрешено помнить.
+    assert remembered[:11] == [0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5]
+    # Когда пять не помещаются, место убирает ещё и самые старые из них.
+    assert remembered[11] == kept
+
+
+@pytest.mark.parametrize("kind", list(FAILURES))
+def test_question_kept_after_a_failure_is_one_of_the_earlier_questions(kind: str) -> None:
+    probe = Probe()
+    model = FakeModel(
+        answer("Иванов Пётр."),
+        calling(call("call-1", "echo", text="привет")),
+        failing_reply("at_the_call_of_stream", kind),
+        answer("Никто."),
+        answer("Иванов."),
+    )
+    agent = make_agent(model, probe, memory_questions=1)
+    failed_question = "Вопрос, на котором модель откажет"
+    last_question = "А кто из них старше?"
+
+    agent.ask(QUESTION)
+    with pytest.raises(FAILURES[kind]):
+        agent.ask(failed_question)
+    agent.ask(SECOND_QUESTION)
+    agent.ask(last_question)
+
+    assert probe.runs == [("echo", {"text": "привет"})]
+    # Единственный прошлый вопрос — тот, после которого был сбой: он остался в Переписке
+    # с вызовом и результатом, а вопрос до него убран.
+    request = model.requests[3]
+    assert roles(request) == ["system", "user", "assistant", "tool", "assistant", "user"]
+    assert contents(request, "user") == [failed_question, SECOND_QUESTION]
+    assert results_by_id(request) == {"call-1": "эхо: привет"}
+    assert_no_answer_note(request[-2])
+    assert_paired(request)
+    assert all(QUESTION not in content(message) for message in request)
+    assert all("Иванов Пётр." not in content(message) for message in request)
+    # На следующем вопросе он убран, как любой другой.
+    assert transcript(model.requests[4]) == [
+        ("system", SYSTEM),
+        ("user", SECOND_QUESTION),
+        ("assistant", "Никто."),
+        ("user", last_question),
+    ]
+
+
+@pytest.mark.parametrize("kind", list(FAILURES))
+def test_question_kept_after_a_failure_takes_one_place_of_two(kind: str) -> None:
+    model = FakeModel(
+        answer("Иванов Пётр."),
+        calling(call("call-1", "echo", text="привет")),
+        failing_reply("at_the_call_of_stream", kind),
+        answer("Никто."),
+        answer("Иванов."),
+    )
+    agent = make_agent(model, Probe(), memory_questions=2)
+    failed_question = "Вопрос, на котором модель откажет"
+    last_question = "А кто из них старше?"
+
+    agent.ask(QUESTION)
+    with pytest.raises(FAILURES[kind]):
+        agent.ask(failed_question)
+    agent.ask(SECOND_QUESTION)
+    agent.ask(last_question)
+
+    # Сначала прошлых вопросов два: отвеченный и тот, после которого был сбой.
+    assert contents(model.requests[3], "user") == [QUESTION, failed_question, SECOND_QUESTION]
+    # Затем два последних — вопрос со сбоем и вопрос после него; самый первый убран.
+    request = model.requests[4]
+    assert contents(request, "user") == [failed_question, SECOND_QUESTION, last_question]
+    assert roles(request) == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert results_by_id(request) == {"call-1": "эхо: привет"}
+    assert_paired(request)
+
+
+@pytest.mark.parametrize("kind", list(FAILURES))
+def test_question_removed_after_a_failure_takes_no_place_among_the_earlier_ones(
+    kind: str,
+) -> None:
+    """Вопрос без выполненных вызовов после сбоя в Переписке не остаётся — и не считается."""
+    model = FakeModel(
+        answer("Иванов Пётр."),
+        failing_reply("at_the_call_of_stream", kind),
+        answer("Никто."),
+    )
+    agent = make_agent(model, Probe(), memory_questions=1)
+
+    agent.ask(QUESTION)
+    with pytest.raises(FAILURES[kind]):
+        agent.ask("Вопрос, на котором модель откажет")
+    agent.ask(SECOND_QUESTION)
+
+    assert transcript(model.requests[2]) == [
+        ("system", SYSTEM),
+        ("user", QUESTION),
+        ("assistant", "Иванов Пётр."),
+        ("user", SECOND_QUESTION),
+    ]
 
 
 # --- без функций обратной связи ----------------------------------------------------------------

@@ -12,6 +12,12 @@
 каталог подменены временными в `tests/conftest.py`: настройки программа берёт из `config.toml`
 каталога проекта (тикет #24), настоящих настроек и настоящей Базы тесты не видят. Текущий каталог
 — `tmp_path`, сеть закрыта, настроек git разработчика тесты не видят.
+
+Прогоны на Настройках владельца (`run_scenario(..., settings=...)`), ключ `--reasoning` и отказ
+при окне, в которое запрос не помещается, — из тикета #25. Модель `main` создаёт сама, поэтому
+до печати отчёта без живой модели он доходит только с подставным клиентом на месте
+`openai.OpenAI` (фикстура `served`): клиент проигрывает заданные ответы и записывает аргументы
+`chat.completions.create`.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import time
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -120,6 +127,18 @@ NAMELESS_SETTINGS: dict[str, str | None] = {
 NAMED_SETTINGS = 'endpoint = "http://127.0.0.1:9/v1"\nmodel = "test-model"\n'
 NAMED_ADDRESS = ("127.0.0.1", 9)
 
+# Вопросы, которые тест дописывает к вопросам сценария, чтобы увидеть память чата.
+MORE_QUESTIONS = ("А ещё раз?", "И в последний раз?")
+
+# Настройки прогона для проверки места под запрос (тикет #25). Потолок результата tool во всех
+# трёх случаях — 1024 токена: задан прямо или выведен из окна 8192. В `roomy` четыре таких
+# результата в запрос помещаются, в двух остальных — нет: мало окно или велик потолок ответа.
+ROOM_SETTINGS: dict[str, dict[str, Any]] = {
+    "roomy": {"max_result_tokens": 1024},
+    "small_window": {"context_window": 8192},
+    "big_output_limit": {"max_result_tokens": 1024, "max_output_tokens": 26000},
+}
+
 # Переменные окружения, через которые git разработчика мог бы повлиять на историю.
 DEVELOPER_GIT_VARIABLES = (
     "GIT_AUTHOR_NAME",
@@ -203,6 +222,52 @@ class Restless:
             return iter(events(self._replies[number], number))
         step = Step("glob", {"pattern": f"нет-такого-{number}-*.md"})
         return iter(events(Reply(steps=(step,), text=self._text), number))
+
+
+class Served:
+    """Что отдаёт и что получил подставной клиент на месте `openai.OpenAI`.
+
+    `replies` — ответы модели на один вопрос, по порядку. Который из них отдать, клиент решает
+    по числу ответов модели в самом запросе, а не по счётчику: каждый Прогон начинается с первого
+    ответа, сколько бы клиентов программа ни создала. `requests` — аргументы всех вызовов
+    `chat.completions.create`.
+    """
+
+    def __init__(self) -> None:
+        self.replies: tuple[Reply, ...] = ()
+        self.requests: list[dict[str, Any]] = []
+
+    def client(self, *_: Any, **__: Any) -> Any:
+        """Клиент с `chat.completions.create(**kwargs)` — то, что возвращает `openai.OpenAI`.
+
+        Адрес и ключ, с которыми клиент создан, ему не нужны: к сети он не обращается.
+        """
+        completions = SimpleNamespace(create=self._create)
+        return SimpleNamespace(chat=SimpleNamespace(completions=completions))
+
+    def _create(self, **kwargs: Any) -> list[Any]:
+        # Глубокая копия: цикл агента может менять сообщения позже.
+        self.requests.append(copy.deepcopy(kwargs))
+        said = sum(message["role"] == "assistant" for message in kwargs["messages"])
+        reply = self.replies[min(said, len(self.replies) - 1)]
+        parts = [
+            SimpleNamespace(
+                index=index,
+                id=f"call_{said}_{index}",
+                type="function",
+                function=SimpleNamespace(
+                    name=step.tool, arguments=json.dumps(step.arguments, ensure_ascii=False)
+                ),
+            )
+            for index, step in enumerate(reply.steps)
+        ]
+        answer = SimpleNamespace(content=reply.text or None, tool_calls=parts or None)
+        end = SimpleNamespace(content=None, tool_calls=None)
+        reason = "tool_calls" if parts else "stop"
+        return [
+            SimpleNamespace(choices=[SimpleNamespace(index=0, delta=answer, finish_reason=None)]),
+            SimpleNamespace(choices=[SimpleNamespace(index=0, delta=end, finish_reason=reason)]),
+        ]
 
 
 class Broken:
@@ -345,6 +410,47 @@ def seen(watching: Watching) -> list[Snapshot]:
 
 def text_of(data: bytes) -> str:
     return data.decode("utf-8")
+
+
+def asked(messages: list[dict[str, Any]]) -> list[str]:
+    """Вопросы владельца в запросе к модели, по порядку."""
+    return [message["content"] for message in messages if message["role"] == "user"]
+
+
+def tool_results(messages: list[dict[str, Any]]) -> list[str]:
+    """Результаты вызовов tools в запросе к модели, по порядку."""
+    return [message["content"] for message in messages if message["role"] == "tool"]
+
+
+def size(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+    """Размер запроса по тикету #15: содержимое сообщений, имена и аргументы вызовов, JSON схем."""
+    total = len(json.dumps(tools, ensure_ascii=False))
+    for message in messages:
+        total += len(message.get("content") or "")
+        for requested in message.get("tool_calls") or []:
+            total += len(requested["function"]["name"]) + len(requested["function"]["arguments"])
+    return total
+
+
+def longest_file(snapshot: Snapshot) -> tuple[str, int]:
+    """Самый длинный файл Контакта в снимке Базы: имя и длина текста в символах."""
+    sizes = {
+        name: len(text_of(data)) for name, data in snapshot.files.items() if name.endswith(".md")
+    }
+    name = max(sizes, key=lambda found: sizes[found])
+    return name, sizes[name]
+
+
+def long_journal_file(temp: Path, settings: Settings | None) -> tuple[str, int]:
+    """Файл длинного Журнала в свежей Базе сценария `long_journal` на заданных настройках.
+
+    Без настроек `run_scenario` вызывается без них. Образец решения сценарий при этом проходит.
+    """
+    item = scenario("long_journal")
+    model = Watching(solution_model(item), temp)
+    result = play(item, model, **({} if settings is None else {"settings": settings}))
+    assert result.passed is True, result.problems
+    return longest_file(seen(model)[0])
 
 
 def changed_files(before: Snapshot, after: Snapshot) -> list[str]:
@@ -517,6 +623,23 @@ def connections(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 
 
 @pytest.fixture
+def served(monkeypatch: pytest.MonkeyPatch) -> Served:
+    """Подставной клиент на месте `openai.OpenAI`: `main` идёт до отчёта без живой модели.
+
+    Подменён и сам пакет `openai`, и имя `OpenAI` в `local_agents.openai_model` — на случай,
+    если модуль подключает клиента в начале файла, а не при создании модели.
+    """
+    import openai
+
+    import local_agents.openai_model
+
+    found = Served()
+    monkeypatch.setattr(openai, "OpenAI", found.client)
+    monkeypatch.setattr(local_agents.openai_model, "OpenAI", found.client, raising=False)
+    return found
+
+
+@pytest.fixture
 def undos(temp: Path, monkeypatch: pytest.MonkeyPatch) -> list[Snapshot | None]:
     """Снимки Базы сразу после каждой выполненной Отмены (`History.undo`)."""
     taken: list[Snapshot | None] = []
@@ -673,6 +796,147 @@ def test_model_that_knows_nothing_fails_the_scenario(name: str) -> None:
     assert model.requests == len(item.questions)
     assert result.calls == ()
     assert result.answers == (DONT_KNOW,) * len(item.questions)
+
+
+# --- прогон на Настройках владельца (тикет #25) ------------------------------------------------
+
+
+def test_every_scenario_asks_one_question() -> None:
+    """Сценариев, где ответ опирается на прошлый вопрос, нет: у каждого вопрос один.
+
+    Поэтому без памяти чата (`memory_questions=0`) пройдены все двенадцать, без исключений.
+    Сценарий с несколькими вопросами роняет этот тест: тогда решают, опирается ли его ответ
+    на прошлый вопрос, и называют его исключением поимённо в тесте ниже.
+    """
+    assert [item.name for item in SCENARIOS if len(item.questions) != 1] == []
+
+
+@needs_git
+@pytest.mark.parametrize("name", SCENARIO_NAMES)
+def test_scenario_is_passed_without_reasoning_and_without_memory(name: str) -> None:
+    item = scenario(name)
+    settings = Settings(reasoning="off", memory_questions=0)
+
+    result = play(item, solution_model(item), settings=settings)
+
+    assert result.passed is True, result.problems
+    assert result.calls == steps_of(item.solution)
+    assert result.answers == final_texts(item.solution)
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("memory", "remembered"), [(None, 2), (1, 1), (0, 0)], ids=["not_given", "one", "zero"]
+)
+def test_run_scenario_takes_memory_questions_from_the_settings(
+    temp: Path, memory: int | None, remembered: int
+) -> None:
+    """Сценарий с тремя вопросами собран в тесте: у сценариев программы вопрос один."""
+    item = scenario("find_by_description")
+    questions = (*item.questions, *MORE_QUESTIONS)
+    assert len(questions) == 3
+    solution = (*item.solution, *(Reply(text="Повторяю.") for _ in MORE_QUESTIONS))
+    several = dataclasses.replace(item, questions=questions, solution=solution)
+    model = Watching(Replay(solution), temp)
+    settings = Settings() if memory is None else Settings(memory_questions=memory)
+
+    play(several, model, settings=settings)
+
+    # Запрос на третий вопрос: прошлых вопросов — не больше, чем велят помнить настройки.
+    assert asked(model.messages[-1]) == list(questions[2 - remembered :])
+
+
+@needs_git
+@pytest.mark.parametrize("name", SCENARIO_NAMES)
+def test_base_named_in_the_settings_is_not_read_and_not_changed(
+    tmp_path: Path, temp: Path, name: str
+) -> None:
+    """`settings.base` — существующая База с Историей; База Прогона всё равно временная."""
+    item = scenario(name)
+    owned = tmp_path / "owned-base"
+    write(owned / TRAP_FILE, TRAP_CONTACT)
+    assert History(owned).commit_manual_edits() is True
+    before = tree(owned)
+    assert TRAP_FILE in before
+    model = Watching(solution_model(item), temp)
+
+    result = play(item, model, settings=Settings(base=owned))
+
+    assert result.passed is True, result.problems
+    # Прогон шёл во временном каталоге, и Контакта из Базы владельца модель не видела.
+    assert all(TRAP_FILE not in snapshot.files for snapshot in seen(model))
+    # Каталог из настроек прежний: файлы, История, служебные файлы git — побайтно.
+    assert tree(owned) == before
+    assert list(temp.iterdir()) == []
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("options", "limit"),
+    [({"context_window": 16384}, 4710), ({"max_result_tokens": 1000}, 2300)],
+    ids=["window_16384", "result_limit_1000"],
+)
+def test_long_journal_file_is_built_from_the_result_limit_of_the_settings(
+    temp: Path, options: dict[str, Any], limit: int
+) -> None:
+    settings = Settings(**options)
+    assert settings.max_result_chars == limit
+    _, by_default = long_journal_file(temp, None)
+    assert by_default > Settings().max_result_chars
+
+    _, built = long_journal_file(temp, settings)
+
+    # Файл не помещается в один результат `read` при потолке из настроек...
+    assert built > limit
+    # ...и построен от этого потолка, а не от потолка по умолчанию: он короче.
+    assert built < by_default
+
+
+@needs_git
+@pytest.mark.parametrize("case", list(ROOM_SETTINGS))
+def test_run_scenario_takes_the_window_and_the_limits_from_the_settings(
+    temp: Path, case: str
+) -> None:
+    """Модель четыре раза читает длинный файл: вытеснение показывает место под запрос."""
+    settings = Settings(**ROOM_SETTINGS[case])
+    limit = int(1024 * 2.3)
+    assert settings.max_result_chars == limit
+    room = int((settings.context_window - settings.max_output_tokens) * 2.3)
+    item = scenario("long_journal")
+    path, _ = long_journal_file(temp, settings)
+    reads = 4
+    # Каждое чтение — со своей строки: одинаковых вызовов подряд нет.
+    replies = [
+        Reply(steps=(Step("read", {"path": path, "offset": 1 + 10 * number}),))
+        for number in range(reads)
+    ]
+    model = Watching(Replay([*replies, Reply(text="Прочитал.")]), temp)
+
+    play(item, model, settings=settings)
+
+    assert len(model.messages) == reads + 1
+    # Результат каждого чтения — каким он пришёл модели сразу после вызова.
+    fresh = [tool_results(model.messages[number + 1])[-1] for number in range(reads)]
+    for text in fresh:
+        # Потолок результата — из настроек: показанная часть файла не длиннее его, пометка
+        # об обрезке идёт последней строкой сверх него.
+        shown, _, mark = text.rpartition("\n")
+        assert mark.startswith("[")
+        assert len(shown) <= limit
+    last, tools = model.messages[reads], model.tools[reads]
+    received = tool_results(last)
+    assert len(received) == reads
+    # Размер запроса, в котором все четыре результата целы.
+    whole = size(last, tools) - sum(map(len, received)) + sum(map(len, fresh))
+    assert size(last, tools) <= room
+    assert received[-1] == fresh[-1]
+    if case == "roomy":
+        assert whole <= room
+        assert received == fresh
+    else:
+        # Запрос с целыми результатами не помещается в место под запрос: старые вытеснены.
+        assert whole > room
+        assert received != fresh
 
 
 # --- общие требования --------------------------------------------------------------------------
@@ -1157,7 +1421,7 @@ def test_main_help_exits_with_zero_and_names_the_options(
 
     assert code == 0
     printed = capsys.readouterr()
-    for option in ("--model", "--repeats", "--scenario"):
+    for option in ("--model", "--reasoning", "--repeats", "--scenario"):
         assert option in printed.out + printed.err
     assert connections == []
 
@@ -1266,3 +1530,183 @@ def test_main_takes_the_model_and_the_endpoint_from_the_settings_file_of_the_pro
     # Временная База убрана, каталог проекта прежний.
     assert list(temp.iterdir()) == []
     assert tree(project) == before
+
+
+# --- команда: рассуждения и окно (тикет #25) ---------------------------------------------------
+
+
+def test_main_refuses_a_reasoning_mode_other_than_on_and_off(
+    tmp_path: Path,
+    project: Path,
+    temp: Path,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Модель в настройках названа: остановить программу может только значение `--reasoning`,
+    # и образца файла настроек, где оба значения записаны, в stderr нет.
+    write(settings_file(project), NAMED_SETTINGS)
+    before = tree(tmp_path), tree(project)
+
+    code = exit_code(
+        ["--reasoning", "maybe", "--scenario", "find_by_description", "--repeats", "1"]
+    )
+
+    assert code == 2
+    printed = capsys.readouterr()
+    # Оба допустимых значения — отдельными словами, вне путей временных каталогов.
+    said = printed.err.replace(str(project), "").replace(str(tmp_path), "")
+    assert re.search(r"\bon\b", said) is not None, printed.err
+    assert re.search(r"\boff\b", said) is not None, printed.err
+    assert "Traceback" not in printed.err
+    assert connections == []
+    assert list(temp.iterdir()) == []
+    assert (tree(tmp_path), tree(project)) == before
+
+
+def test_main_with_a_window_too_small_for_the_chat_stops_before_the_model(
+    tmp_path: Path,
+    project: Path,
+    temp: Path,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write(settings_file(project), NAMED_SETTINGS + "context_window = 1024\n")
+    before = tree(tmp_path), tree(project)
+    # Имя ключа и кириллица ищутся в самом сообщении: в путях временных каталогов их нет.
+    assert "context_window" not in str(tmp_path) + str(project)
+    assert CYRILLIC.search(str(tmp_path) + str(project)) is None
+
+    code = exit_code(["--scenario", "find_by_description", "--repeats", "1"])
+
+    assert code == 2
+    printed = capsys.readouterr()
+    assert "context_window" in printed.err
+    assert CYRILLIC.search(printed.err) is not None, printed.err
+    assert "Traceback" not in printed.err
+    assert "Traceback" not in printed.out
+    assert connections == []
+    # Ни Базы владельца, ни временной Базы не появилось; файл настроек прежний.
+    assert list(temp.iterdir()) == []
+    assert (tree(tmp_path), tree(project)) == before
+
+
+# Откуда взят режим рассуждений: ключ `reasoning` файла настроек (`None` — ключа нет), значение
+# `--reasoning` (`None` — ключа команды нет) и что должно уйти в `reasoning_effort` (`None` —
+# ключа в запросе нет).
+REASONING_SOURCES: dict[str, tuple[str | None, str | None, str | None]] = {
+    "nothing_given": (None, None, None),
+    "option_off": (None, "off", "none"),
+    "option_on": (None, "on", None),
+    "settings_off": ("off", None, "none"),
+    "option_on_over_settings_off": ("off", "on", None),
+    "option_off_over_settings_on": ("on", "off", "none"),
+}
+
+
+def reasoning_run(
+    project: Path, served: Served, in_the_file: str | None, option: str | None, repeats: int = 1
+) -> int:
+    """Запуск `main` на `find_by_description` с подставным клиентом, который отвечает образцом."""
+    item = scenario("find_by_description")
+    key = "" if in_the_file is None else f'reasoning = "{in_the_file}"\n'
+    write(settings_file(project), NAMED_SETTINGS + "max_output_tokens = 2000\n" + key)
+    served.replies = item.solution
+    served.requests.clear()
+    mode = [] if option is None else ["--reasoning", option]
+    return exit_code([*mode, "--scenario", item.name, "--repeats", str(repeats)])
+
+
+@needs_git
+@pytest.mark.parametrize("case", list(REASONING_SOURCES))
+def test_main_sends_the_reasoning_mode_of_the_option_or_of_the_settings(
+    project: Path,
+    temp: Path,
+    served: Served,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    in_the_file, option, effort = REASONING_SOURCES[case]
+    repeats = 2
+
+    code = reasoning_run(project, served, in_the_file, option, repeats)
+
+    printed = capsys.readouterr()
+    assert code == 0, printed.err
+    assert "Traceback" not in printed.err
+    # Каждый Прогон — все ответы образца решения, и все запросы ушли подставному клиенту.
+    assert len(served.requests) == repeats * len(scenario("find_by_description").solution)
+    assert connections == []
+    for request in served.requests:
+        assert request.get("reasoning_effort") == effort
+        assert ("reasoning_effort" in request) is (effort is not None)
+        assert "extra_body" not in request
+        # Остальное — из файла настроек владельца.
+        assert request["model"] == "test-model"
+        assert request["max_tokens"] == 2000
+    assert list(temp.iterdir()) == []
+
+
+@needs_git
+def test_main_output_names_the_reasoning_mode(
+    project: Path, served: Served, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Вывод прогонов с рассуждениями и без них различается, откуда бы режим ни был взят.
+
+    Ответы подставной модели во всех запусках одни и те же, поэтому различие — только режим.
+    """
+    outputs: dict[str, str] = {}
+    for case in ("option_on", "nothing_given", "option_off", "settings_off"):
+        in_the_file, option, _ = REASONING_SOURCES[case]
+        code = reasoning_run(project, served, in_the_file, option)
+        printed = capsys.readouterr()
+        assert code == 0, printed.err
+        # Отчёт напечатан: в выводе назван сценарий.
+        assert "find_by_description" in printed.out
+        outputs[case] = printed.out
+
+    for with_reasoning in ("option_on", "nothing_given"):
+        for without in ("option_off", "settings_off"):
+            assert outputs[with_reasoning] != outputs[without], (with_reasoning, without)
+
+
+@needs_git
+def test_main_runs_the_scenarios_on_the_settings_of_the_owner(
+    tmp_path: Path,
+    project: Path,
+    temp: Path,
+    served: Served,
+    connections: list[Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Потолки из файла настроек доходят до Прогона, а База из настроек остаётся нетронутой."""
+    limit = int(512 * 2.3)
+    path, _ = long_journal_file(temp, Settings(max_result_tokens=512))
+    owned = tmp_path / "owned-base"
+    write(owned / TRAP_FILE, TRAP_CONTACT)
+    limits = "max_result_tokens = 512\nmax_output_tokens = 2000\n"
+    write(settings_file(project), NAMED_SETTINGS + limits + f'base = "{owned}"\n')
+    before = tree(owned), tree(project)
+    # Модель читает длинный файл и отвечает, что ничего не нашла: сценарий не пройден.
+    served.replies = (Reply(steps=(Step("read", {"path": path}),)), Reply(text=DONT_KNOW))
+
+    code = exit_code(["--scenario", "long_journal", "--repeats", "1"])
+
+    printed = capsys.readouterr()
+    assert code == 1, printed.err
+    assert "Traceback" not in printed.err
+    assert "long_journal" in printed.out
+    assert connections == []
+    assert len(served.requests) == 2
+    assert all(request["max_tokens"] == 2000 for request in served.requests)
+    # Результат `read` обрезан по потолку из файла настроек: показанная часть файла не длиннее
+    # его, пометка об обрезке — последней строкой сверх него.
+    received = tool_results(served.requests[1]["messages"])
+    assert len(received) == 1
+    shown, _, mark = received[0].rpartition("\n")
+    assert mark.startswith("[")
+    assert 0 < len(shown) <= limit
+    # База из настроек не прочитана и не изменена, каталог проекта прежний.
+    assert TRAP_FILE not in received[0]
+    assert (tree(owned), tree(project)) == before
+    assert list(temp.iterdir()) == []
