@@ -10,6 +10,10 @@
 закрыта: команда, которая попробует соединиться с моделью, получит отказ, а тест это заметит.
 Тексты проверяются по фактам (текст `SettingsError`, тема коммита, имя ключа, путь), а не по
 формулировкам.
+
+Отказ команды `chat` при окне, в которое запрос не помещается, и работа `import` и `undo` с таким
+окном — из тикета #25; `contacts mcp` с окном 1024 проверяет
+`test_command_without_base_takes_the_base_and_the_window_from_the_settings` в `test_mcp_server.py`.
 """
 
 from __future__ import annotations
@@ -83,6 +87,16 @@ NAMELESS_SETTINGS: dict[str, str | None] = {
     "no_file": None,
     "key_left_out": f'endpoint = "{ENDPOINT}"\n',
     "empty_value": f'endpoint = "{ENDPOINT}"\nmodel = ""\n',
+}
+
+# Ключи файла настроек, с которыми в запрос не помещаются инструкции чата, схемы семи tools и
+# один результат tool (тикет #25). Окно 1024 названо в тикете для команды, остальные случаи —
+# те, которым отказывает `check_window`.
+NO_ROOM: dict[str, dict[str, int]] = {
+    "window_1024": {"context_window": 1024},
+    "window_4096": {"context_window": 4096},
+    "output_limit_32000": {"max_output_tokens": 32000},
+    "result_limit_30000": {"max_result_tokens": 30000},
 }
 
 
@@ -440,6 +454,94 @@ def test_chat_does_not_take_the_llm_from_the_old_place_in_home(
     assert_no_traceback(printed)
     assert connections == []
     assert not (tmp_path / "old-base").exists()
+
+
+# --- окно, в которое запрос не помещается (тикет #25) ------------------------------------------
+
+
+@pytest.mark.parametrize("with_base", [False, True], ids=["base_from_settings", "base_given"])
+@pytest.mark.parametrize("case", list(NO_ROOM))
+def test_chat_does_not_start_when_the_request_cannot_fit_the_window(
+    tmp_path: Path,
+    project: Path,
+    connections: list[Any],
+    no_input: EmptyInput,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    with_base: bool,
+) -> None:
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME, **NO_ROOM[case])
+    # Имя ключа ищется в самом сообщении: в путях временных каталогов его нет.
+    assert "context_window" not in str(tmp_path) + str(project)
+    assert_command_exists("chat", capsys)
+
+    code = exit_code(["chat", *(["--base", str(tmp_path / "base")] if with_base else [])])
+
+    assert code == 2
+    printed = capsys.readouterr()
+    assert str(settings_file(project)) in printed.err
+    assert "context_window" in printed.err
+    assert CYRILLIC.search(printed.err) is not None, printed.err
+    assert_no_traceback(printed)
+    # Чат не начат: к модели команда не обращалась и ввода владельца не ждала.
+    assert connections == []
+    assert no_input.reads == 0
+
+
+@needs_git
+@pytest.mark.parametrize("window", [8192, 32768])
+def test_chat_starts_when_the_request_fits_the_window(
+    tmp_path: Path,
+    project: Path,
+    connections: list[Any],
+    no_input: EmptyInput,
+    capsys: pytest.CaptureFixture[str],
+    window: int,
+) -> None:
+    """Обратная сторона отказа: при окне, в которое запрос помещается, чат дошёл до ввода."""
+    configure(project, endpoint=ENDPOINT, model=MODEL_NAME, context_window=window)
+
+    code = main(["chat", "--base", str(tmp_path / "base")])
+
+    assert code == 0
+    assert no_input.reads >= 1
+    assert connections == []
+    assert_no_traceback(capsys.readouterr())
+
+
+@needs_git
+@pytest.mark.parametrize("case", list(NO_ROOM))
+def test_import_works_with_settings_that_leave_no_room_for_the_chat(
+    project: Path, source: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    configure(project, **NO_ROOM[case])
+
+    code = main(["import", str(source)])
+
+    assert code == 0
+    assert sorted(base_files(project / "data" / "base")) == [IMPORTED]
+    printed = capsys.readouterr()
+    assert printed.out.strip() != ""
+    assert_no_traceback(printed)
+
+
+@needs_git
+@pytest.mark.parametrize("case", list(NO_ROOM))
+def test_undo_works_with_settings_that_leave_no_room_for_the_chat(
+    project: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    configure(project, **NO_ROOM[case])
+    base = make_base(project / "data" / "base")
+    before = base_files(base)
+    subject = agent_change(base, "edit")
+
+    code = main(["undo"])
+
+    assert code == 0
+    assert base_files(base) == before
+    printed = capsys.readouterr()
+    assert subject in printed.out
+    assert_no_traceback(printed)
 
 
 # --- ошибка в файле настроек -------------------------------------------------------------------

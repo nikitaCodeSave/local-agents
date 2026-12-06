@@ -21,6 +21,7 @@ from local_agents.live_check import (
     run_scenario,
     solution_model,
 )
+from local_agents.settings import Settings
 from local_agents.toolkit import Toolbox
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="в системе нет git")
@@ -168,7 +169,7 @@ def test_long_journal_does_not_fit_one_read_whatever_the_window(window: int) -> 
     """Сценарий проверяет работу с обрезанным файлом и при большом окне модели."""
     model = _ReadsTheLongFile()
 
-    result = run_scenario(scenario("long_journal"), model, context_window=window)
+    result = run_scenario(scenario("long_journal"), model, settings=Settings(context_window=window))
 
     assert not result.passed
     assert "NOT shown" in model.read_result.splitlines()[-1]

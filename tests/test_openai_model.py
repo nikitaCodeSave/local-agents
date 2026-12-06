@@ -4,6 +4,10 @@
 `chat.completions.create(**kwargs)` записывает аргументы и возвращает последовательность кусков
 потока. Проверяется, что ушло в `create` и какие события `TextDelta` / `ToolCall` / `Finish`
 отдал `OpenAIModel.stream`. Текст `ModelError` проверяется по фактам (кириллица, адрес endpoint).
+
+Рассуждения модели и потолок ответа в запросе — из тикета #25: `reasoning = "off"` отправляет
+`reasoning_effort="none"`, `"on"` не добавляет в запрос ничего, `max_tokens` — потолок ответа
+из настроек.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import pytest
 
 from local_agents.agent import Finish, ModelError, TextDelta, ToolCall
 from local_agents.openai_model import OpenAIModel
-from local_agents.settings import Settings
+from local_agents.settings import Settings, load_settings
 
 CYRILLIC = re.compile("[а-яё]", re.IGNORECASE)
 
@@ -160,6 +164,14 @@ def assert_finish_is_last(events: list[Any]) -> None:
     assert [event for event in events if isinstance(event, Finish)] == [events[-1]]
 
 
+def request_of(settings: Settings, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Аргументы, с которыми модель на этих настройках вызвала `chat.completions.create`."""
+    client = FakeClient([chunk("Никто."), chunk(finish="stop")])
+    list(OpenAIModel(settings, client=client).stream(MESSAGES, TOOLS if tools is None else tools))
+    assert len(client.requests) == 1
+    return client.requests[0]
+
+
 # --- запрос ------------------------------------------------------------------------------------
 
 
@@ -181,6 +193,80 @@ def test_request_carries_model_messages_tools_stream_and_max_tokens(
     assert request["tools"] == TOOLS
     assert request["stream"] is True
     assert request["max_tokens"] == settings.max_output_tokens == max_tokens
+
+
+# Потолок ответа задан настройкам явно: поля настроек -> ожидаемый `max_tokens`.
+GIVEN_OUTPUT_LIMITS: dict[str, tuple[dict[str, Any], int]] = {
+    "below_the_eighth_of_the_window": ({"context_window": 8192, "max_output_tokens": 300}, 300),
+    "above_the_eighth_of_the_window": ({"context_window": 8192, "max_output_tokens": 3000}, 3000),
+    "with_the_default_window": ({"max_output_tokens": 8192}, 8192),
+    # Потолок результата tool на потолок ответа не влияет.
+    "result_limit_given_instead": ({"context_window": 8192, "max_result_tokens": 100}, 1024),
+    "both_limits_given": ({"max_output_tokens": 2000, "max_result_tokens": 100}, 2000),
+}
+
+
+@pytest.mark.parametrize("case", list(GIVEN_OUTPUT_LIMITS))
+def test_max_tokens_is_the_output_limit_of_the_settings(tmp_path: Path, case: str) -> None:
+    options, max_tokens = GIVEN_OUTPUT_LIMITS[case]
+    settings = Settings(endpoint=ENDPOINT, model=MODEL_NAME, base=tmp_path / "base", **options)
+
+    request = request_of(settings)
+
+    assert request["max_tokens"] == settings.max_output_tokens == max_tokens
+
+
+@pytest.mark.parametrize("tools", [TOOLS, []], ids=["with_tools", "without_tools"])
+def test_reasoning_off_sends_reasoning_effort_none(
+    tmp_path: Path, tools: list[dict[str, Any]]
+) -> None:
+    settings = Settings(
+        endpoint=ENDPOINT, model=MODEL_NAME, base=tmp_path / "base", reasoning="off"
+    )
+
+    request = request_of(settings, tools)
+
+    assert request.get("reasoning_effort") == "none"
+    assert "extra_body" not in request
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["by_default", "on"])
+@pytest.mark.parametrize("tools", [TOOLS, []], ids=["with_tools", "without_tools"])
+def test_reasoning_on_adds_nothing_to_the_request(
+    tmp_path: Path, tools: list[dict[str, Any]], given: bool
+) -> None:
+    options: dict[str, Any] = {"reasoning": "on"} if given else {}
+    on = Settings(endpoint=ENDPOINT, model=MODEL_NAME, base=tmp_path / "base", **options)
+    off = Settings(endpoint=ENDPOINT, model=MODEL_NAME, base=tmp_path / "base", reasoning="off")
+
+    request = request_of(on, tools)
+
+    assert "reasoning_effort" not in request
+    assert "extra_body" not in request
+    # От запроса без рассуждений он отличается одним ключом.
+    without = request_of(off, tools)
+    assert request == {key: value for key, value in without.items() if key != "reasoning_effort"}
+    assert set(without) - set(request) == {"reasoning_effort"}
+
+
+@pytest.mark.parametrize(
+    ("line", "sent"),
+    [('reasoning = "off"\n', "none"), ('reasoning = "on"\n', None), ("", None)],
+    ids=["off", "on", "key_left_out"],
+)
+def test_reasoning_and_output_limit_from_the_settings_file_reach_the_request(
+    project: Path, line: str, sent: str | None
+) -> None:
+    text = f'endpoint = "{ENDPOINT}"\nmodel = "{MODEL_NAME}"\nmax_output_tokens = 2000\n{line}'
+    (project / "config.toml").write_bytes(text.encode("utf-8"))
+
+    request = request_of(load_settings())
+
+    assert request.get("reasoning_effort") == sent
+    assert ("reasoning_effort" in request) is (sent is not None)
+    assert "extra_body" not in request
+    assert request["max_tokens"] == 2000
+    assert request["model"] == MODEL_NAME
 
 
 def test_empty_list_of_tools_is_not_passed(settings: Settings) -> None:

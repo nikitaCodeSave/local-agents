@@ -7,6 +7,10 @@
 модели, аргумент вызова, кириллица), а не по формулировкам. Каждый тест работает только внутри
 `tmp_path` и не видит настроек git разработчика; каталог проекта (`LOCAL_AGENTS_PROJECT`) и
 домашний каталог подменены временными в `tests/conftest.py` (тикет #24).
+
+Потолки ответа и результата tool, число прошлых вопросов и отказ при окне, в которое запрос
+не помещается, — из тикета #25. Окно 4096, с которым потолки проверялись раньше, чат больше не
+принимает: в него не помещаются инструкции и схемы семи tools.
 """
 
 from __future__ import annotations
@@ -23,11 +27,11 @@ from typing import Any
 
 import pytest
 
-from local_agents.agent import Finish, ModelError, TextDelta, ToolCall
+from local_agents.agent import Finish, ModelError, TextDelta, ToolCall, system_instructions
 from local_agents.chat import TOOL_LINE_PREFIX, run_chat
 from local_agents.contacts import contact_tools
 from local_agents.history import History, HistoryError
-from local_agents.settings import Settings
+from local_agents.settings import Settings, SettingsError
 from local_agents.toolkit import Toolbox
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="в системе нет git")
@@ -149,8 +153,10 @@ class Reader:
     def __init__(self, *lines: str) -> None:
         self._lines = list(lines)
         self.ended = False
+        self.calls = 0
 
     def __call__(self) -> str | None:
+        self.calls += 1
         # Чат, который не заметил конца ввода, роняет тест, а не крутится вечно.
         assert not self.ended, "`read_line` вызван снова после конца ввода"
         if self._lines:
@@ -179,8 +185,11 @@ class Screen:
         return [line for line in self.text.split("\n") if line.startswith(TOOL_LINE_PREFIX)]
 
 
-def make_settings(base: Path, window: int = DEFAULT_WINDOW) -> Settings:
-    return Settings(endpoint=ENDPOINT, model="test-model", context_window=window, base=base)
+def make_settings(base: Path, window: int = DEFAULT_WINDOW, **options: Any) -> Settings:
+    """Настройки чата; `options` — остальные поля настроек (тикет #25)."""
+    return Settings(
+        endpoint=ENDPOINT, model="test-model", context_window=window, base=base, **options
+    )
 
 
 def chat(
@@ -190,12 +199,16 @@ def chat(
     window: int = DEFAULT_WINDOW,
     today: date = TODAY,
     screen: Screen | None = None,
+    **options: Any,
 ) -> Screen:
-    """Запускает чат на заданных строках владельца и возвращает то, что он вывел."""
+    """Запускает чат на заданных строках владельца и возвращает то, что он вывел.
+
+    `options` — поля настроек сверх окна: потолки и число прошлых вопросов.
+    """
     screen = screen or Screen()
     reader = Reader(*lines)
     run_chat(
-        make_settings(base, window),
+        make_settings(base, window, **options),
         model,
         read_line=reader,
         write=screen.write,
@@ -305,6 +318,16 @@ def questions(messages: list[dict[str, Any]]) -> list[str]:
 
 def cyrillic_letters(text: str) -> int:
     return len(CYRILLIC.findall(text))
+
+
+def size(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+    """Размер запроса по тикету #15: содержимое сообщений, имена и аргументы вызовов, JSON схем."""
+    total = len(json.dumps(tools, ensure_ascii=False))
+    for message in messages:
+        total += len(message.get("content") or "")
+        for requested in message.get("tool_calls") or []:
+            total += len(requested["function"]["name"]) + len(requested["function"]["arguments"])
+    return total
 
 
 # --- фикстуры ----------------------------------------------------------------------------------
@@ -554,11 +577,11 @@ def test_change_in_a_new_base_is_the_only_commit(tmp_path: Path) -> None:
 
 
 def test_tools_get_the_result_limit_from_the_settings(base: Path) -> None:
-    window = 4096
+    window = 8192
     whole = big_contact("Орлова Вера", 60)
     write(base / BIG_FILE, whole)
     limit = make_settings(base, window).max_result_chars
-    assert limit == 1177
+    assert limit == 2355
     # Файл целиком проходит под потолок по умолчанию и не проходит под потолок из настроек.
     assert limit < len(whole) < 12_000
     assert Toolbox(contact_tools(base)).call("read", {"path": BIG_FILE}).text == whole
@@ -576,7 +599,7 @@ def test_tools_get_the_result_limit_from_the_settings(base: Path) -> None:
 
 
 def test_agent_gets_the_window_from_the_settings(base: Path) -> None:
-    window = 4096
+    window = 8192
     budget = int((window - window // 8) * 2.3)
     whole = big_contact("Орлова Вера", 100)
     write(base / BIG_FILE, whole)
@@ -605,6 +628,137 @@ def test_agent_gets_the_window_from_the_settings(base: Path) -> None:
     assert received != originals
     # При первом чтении переписка ещё помещалась: результат пришёл модели как есть.
     assert results(model.requests[1]) == [originals[0]]
+
+
+# --- потолки и память из настроек (тикет #25) --------------------------------------------------
+
+
+def test_tools_get_the_result_limit_given_in_the_settings(base: Path) -> None:
+    whole = big_contact("Орлова Вера", 60)
+    write(base / BIG_FILE, whole)
+    limit = int(512 * 2.3)
+    assert make_settings(base, max_result_tokens=512).max_result_chars == limit == 1177
+    # Под потолок, выведенный из окна, файл проходит целиком; под заданный — нет.
+    assert limit < len(whole) < make_settings(base).max_result_chars
+    cut = Toolbox(contact_tools(base, max_result_chars=limit)).call("read", {"path": BIG_FILE})
+    assert not cut.is_error
+    model = FakeModel(calling(call("call-1", "read", path=BIG_FILE)), answer("Прочитал."))
+
+    chat(base, model, "Прочитай Орлову.", max_result_tokens=512)
+
+    received = results(model.requests[1])
+    assert received == [cut.text]
+    # Показанная часть файла — не длиннее потолка; пометка об обрезке идёт последней строкой
+    # сверх него (так потолок считают файловые tools, тикет #4).
+    shown, _, mark = received[0].rpartition("\n")
+    assert mark.startswith("[")
+    assert whole.startswith(shown)
+    assert len(shown) <= limit
+    assert len(received[0]) < len(whole)
+    assert "Самая старая запись в конце файла." not in received[0]
+
+
+@pytest.mark.parametrize(
+    ("max_output_tokens", "evicted"), [(256, False), (2000, True)], ids=["small", "big"]
+)
+def test_agent_gets_the_output_limit_from_the_settings(
+    base: Path, max_output_tokens: int, evicted: bool
+) -> None:
+    window = 8192
+    room = int((window - max_output_tokens) * 2.3)
+    write(base / BIG_FILE, big_contact("Орлова Вера", 100))
+    limit = make_settings(base, window).max_result_chars
+    reads = 3
+    # Каждое чтение — со своей строки: одинаковых вызовов подряд нет.
+    arguments = [{"path": BIG_FILE, "offset": 1 + 10 * number} for number in range(reads)]
+    twin = Toolbox(contact_tools(base, max_result_chars=limit))
+    originals = [twin.call("read", one).text for one in arguments]
+    model = FakeModel(
+        *(calling(call(f"call-{number}", "read", **one)) for number, one in enumerate(arguments)),
+        answer("Прочитал."),
+    )
+
+    chat(base, model, "Прочитай Орлову.", window=window, max_output_tokens=max_output_tokens)
+
+    assert len(model.requests) == reads + 1
+    last, tools = model.requests[reads], model.tools[reads]
+    received = results(last)
+    assert len(received) == reads
+    # Размер запроса, в котором все три результата целы.
+    whole = size(last, tools) - sum(map(len, received)) + sum(map(len, originals))
+    # В месте под запрос — окно без потолка ответа — запрос помещается всегда.
+    assert size(last, tools) <= room
+    assert received[-1] == originals[-1]
+    if evicted:
+        # При большом потолке ответа три результата не помещаются: старые вытеснены.
+        assert whole > room
+        assert received != originals
+    else:
+        # При малом — помещаются: Переписка цела.
+        assert whole <= room
+        assert received == originals
+
+
+@pytest.mark.parametrize(
+    ("memory", "remembered"),
+    [(None, [0, 1, 2]), (2, [0, 1, 2]), (1, [1, 2]), (0, [2])],
+    ids=["not_given", "two", "one", "zero"],
+)
+def test_agent_gets_memory_questions_from_the_settings(
+    base: Path, memory: int | None, remembered: list[int]
+) -> None:
+    asked = ["FIRST QUESTION", "SECOND QUESTION", "THIRD QUESTION"]
+    answers = ["ANSWER-ONE", "ANSWER-TWO", "ANSWER-THREE"]
+    model = FakeModel(*(answer(text) for text in answers))
+    options: dict[str, Any] = {} if memory is None else {"memory_questions": memory}
+
+    chat(base, model, *asked, **options)
+
+    assert len(model.requests) == 3
+    # Запрос на третий вопрос: прошлых вопросов — не больше, чем велят помнить настройки.
+    third = model.requests[2]
+    assert questions(third) == [asked[number] for number in remembered]
+    said = [message["content"] for message in third if message["role"] == "assistant"]
+    assert said == [answers[number] for number in remembered[:-1]]
+    if 0 not in remembered:
+        # Первого вопроса и ответа на него нет нигде, кроме, быть может, слов инструкций.
+        assert all("FIRST QUESTION" not in message["content"] for message in third[1:])
+        assert all("ANSWER-ONE" not in message["content"] for message in third[1:])
+
+
+# --- окно, в которое запрос не помещается (тикет #25) ------------------------------------------
+
+# Настройки, с которыми в запрос не помещаются инструкции чата, схемы семи tools и один результат
+# tool. Первый, третий и четвёртый случаи названы в тикете; окно 4096 — то, с которым потолки
+# проверялись до тикета.
+NO_ROOM: dict[str, dict[str, Any]] = {
+    "window_1024": {"context_window": 1024},
+    "window_4096": {"context_window": 4096},
+    "output_limit_32000": {"max_output_tokens": 32000},
+    "result_limit_30000": {"max_result_tokens": 30000},
+}
+
+
+@pytest.mark.parametrize("case", list(NO_ROOM))
+def test_chat_does_not_start_when_the_request_cannot_fit_the_window(base: Path, case: str) -> None:
+    settings = Settings(endpoint=ENDPOINT, model="test-model", base=base, **NO_ROOM[case])
+    # Предпосылка — сумма из тикета: инструкции, схемы и результат tool больше места под запрос.
+    schemas = Toolbox(contact_tools(base)).schemas()
+    needed = (
+        len(system_instructions(TODAY))
+        + len(json.dumps(schemas, ensure_ascii=False))
+        + settings.max_result_chars
+    )
+    assert needed > int((settings.context_window - settings.max_output_tokens) * 2.3)
+    reader = Reader("Кто работает юристом?")
+    model = FakeModel(answer("Никто."))
+
+    with pytest.raises(SettingsError):
+        run_chat(settings, model, read_line=reader, write=Screen().write, today=lambda: TODAY)
+
+    # Отказ — до первого вопроса владельца и до первого запроса к модели.
+    assert reader.calls == 0
+    assert model.requests == []
 
 
 # --- системное сообщение -----------------------------------------------------------------------

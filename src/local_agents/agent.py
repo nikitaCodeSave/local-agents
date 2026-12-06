@@ -4,8 +4,8 @@
 tools и сообщениях владельцу он сообщает тремя функциями. Переписка хранится в формате
 OpenAI chat completions — общем для локальных серверов — и при любом исходе остаётся годной
 для следующего запроса: у каждого вызова есть результат, пустых сообщений нет. Решения
-о порядке вызовов, пределах и вытеснении — в issue #4 и #13. Тексты для модели — на
-английском, для владельца — на русском.
+о порядке вызовов, пределах и вытеснении — в issue #4 и #13, о потолке ответа и числе прошлых
+вопросов — в issue #25. Тексты для модели — на английском, для владельца — на русском.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from datetime import date
 from typing import Any, Protocol
 
 from local_agents.contacts import BASE_INSTRUCTIONS
-from local_agents.settings import DEFAULT_CONTEXT_WINDOW, output_tokens, token_chars
+from local_agents.settings import DEFAULT_CONTEXT_WINDOW, limit_from_window, request_chars
 from local_agents.toolkit import Toolbox, ToolError, parse_arguments
 
 # Третий подряд одинаковый вызов не выполняется, пятый останавливает ответ.
@@ -111,6 +111,8 @@ class Agent:
         *,
         system: str | Callable[[], str],
         context_window: int = DEFAULT_CONTEXT_WINDOW,
+        max_output_tokens: int | None = None,
+        memory_questions: int | None = None,
         max_steps: int = 20,
         on_text: Callable[[str], None] | None = None,
         on_tool: Callable[[str, dict[str, Any]], None] | None = None,
@@ -125,12 +127,19 @@ class Agent:
         self._on_tool = on_tool or _ignore
         self._on_notice = on_notice or _ignore
         # Сколько символов запроса помещается в окно, если оставить место на ответ модели.
-        self._budget = token_chars(context_window - output_tokens(context_window))
+        if max_output_tokens is None:
+            max_output_tokens = limit_from_window(context_window)
+        self._budget = request_chars(context_window, max_output_tokens)
+        # Сколько прошлых вопросов помнить; `None` — сколько помещается.
+        self._memory_questions = memory_questions
         # Переписка по вопросам: каждый список начинается с вопроса владельца.
         self._turns: list[list[dict[str, Any]]] = []
 
     def ask(self, question: str) -> str:
         """Отвечает на вопрос владельца; возвращает текст последнего ответа модели."""
+        if self._memory_questions is not None:
+            # Прошлые вопросы сверх заданного числа уходят из Переписки насовсем, с ответами.
+            del self._turns[: max(0, len(self._turns) - self._memory_questions)]
         turn: list[dict[str, Any]] = [{"role": "user", "content": question}]
         self._turns.append(turn)
         try:
